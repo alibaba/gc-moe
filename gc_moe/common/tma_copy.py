@@ -47,13 +47,17 @@ def load_mixed_k128_tma(activation_map: cute.Pointer,
                         shared_weight_gran_k: cutlass.Constexpr,
                         has_shared: cutlass.Constexpr,
                         shared_weight_cache_hint: cutlass.Constexpr,
-                        routed_weight_linger: cutlass.Constexpr) -> None:
+                        routed_weight_linger: cutlass.Constexpr,
+                        shared_block_m: cutlass.Constexpr = 0,
+                        shared_sf_block_m: cutlass.Constexpr = 0) -> None:
     """Warp 0/1 stage the same K128 task through 2CTA TensorMaps.
 
     Both CTAs issue their own TMA transfers into local SMEM. The leader's
     full barrier counts two arrivals per CTA and source-byte transaction
     counts for both CTAs. The caller waits it before issuing mixed MMA.
     """
+    sh_bm = shared_block_m if shared_block_m > 0 else block_m
+    sh_sf_m = shared_sf_block_m if shared_sf_block_m > 0 else sf_block_m
     cute.arch.mbarrier_wait(empty_bar, stage_phase ^ Uint32(1))
     k_idx = k_block * Uint32(128)
     # Every activation tile is read again by the other N-tiles of its
@@ -61,18 +65,24 @@ def load_mixed_k128_tma(activation_map: cute.Pointer,
     cache_hint = Uint64(EVICT_LAST)
     if cutlass.const_expr(loader_warp == 0):
         aligned_m = (valid_m + Uint32(15)) & Uint32(~15)
-        m_idx = block_idx * Uint32(block_m)
+        logical_m = Uint32(block_m)
+        task_sf_m = Uint32(sf_block_m)
+        if cutlass.const_expr(has_shared and (sh_bm != block_m or sh_sf_m != sf_block_m)):
+            if is_shared != Uint32(0):
+                logical_m = Uint32(sh_bm)
+                task_sf_m = Uint32(sh_sf_m)
+        m_idx = block_idx * logical_m
         if cta_rank != Uint32(0):
             m_idx += aligned_m // Uint32(2)
         with cute.arch.elect_one():
             tile_g2s_2cta_2d(activation_smem, activation_map, full_bar,
                              k_idx, m_idx, cache_hint)
             tile_g2s_2cta_2d(activation_sf_smem, activation_sf_map, full_bar,
-                             block_idx * Uint32(sf_block_m), k_block,
+                             block_idx * task_sf_m, k_block,
                              cache_hint)
             if cta_rank == Uint32(0):
                 cute.arch.mbarrier_arrive_and_expect_tx(
-                    full_bar, 2 * (activation_rows * Uint32(128) + Uint32(sf_block_m * 4)))
+                    full_bar, Uint32(2) * (activation_rows * Uint32(128) + task_sf_m * Uint32(4)))
             else:
                 cute.arch.mbarrier_arrive(full_bar, peer_cta_rank_in_cluster=0)
     else:

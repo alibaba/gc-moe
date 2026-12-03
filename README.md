@@ -1,15 +1,11 @@
-# GC MoE
+# GC (Green Context) MoE
 
-GC MoE accelerates mixture-of-experts inference with low-precision decode kernels for NVIDIA GPUs and Sail PPUs.
+GC MoE accelerates mixture-of-experts inference with low-precision decode and real-time load balance for NVIDIA GPUs and Sail PPUs.
 
-GC MoE provides expert-parallel mixture-of-experts (MoE) decode operators for
-NVIDIA GPUs and Sail PPUs. The operators dispatch tokens to routed experts
-and combine routed and optional fused shared-expert outputs into BF16 results.
-
-The CuTe DSL backend uses CUDA Graphs and Green Contexts to overlap token
+The CuTe DSL backend uses Green Contexts and CUDA Graphs to overlap token
 dispatch with Tensor Core computation. It supports FP8/FP4 decode on Hopper
-and Blackwell, and adds NVFP4 and a dedicated Kimi K3 path with BF16 shared
-experts on Blackwell.
+and Blackwell. On Blackwell, it also supports NVFP4, a dedicated Kimi K3 path
+with BF16 shared experts, and ECO for real-time expert load balancing.
 
 On Sail ZW-M890P, the backend uses Tensor Cells for W4A4 and W4A8 routed decode.
 An optional fused W8A8 PTPC shared expert can run on a side stream alongside
@@ -23,7 +19,7 @@ Test procedures, benchmark configuration, and results are in the
 
 ## Operator overview
 
-SM100 and SM103 provide the general FP8/FP4, NVFP4 and Kimi K3 operators.
+SM100 and SM103 provide the general FP8/FP4, online ECO, NVFP4 and Kimi K3 operators.
 SM90 and SM120 each have a dedicated operator. Each CUDA figure shows (a) the
 work of every graph role and (b) how the roles overlap across the two Green
 Contexts: solid bars are role execution, dashed arrows completion joins and
@@ -33,6 +29,15 @@ dotted arrows data gates.
 roles on two Green Contexts; combine joins both.
 
 ![Roles and Green Context parallelism of fp8_fp4_gc_moe on SM100](assets/fp8_fp4_gc_moe.png)
+
+**`fp8_fp4_gc_moe_eco`** — SM100 (compute capabilities 10.0 and 10.3), with
+online replica quotas based on the live logical routes and a prepacked
+`EcoMeta` placement. Dispatch and Compute overlap single-copy work with
+replica planning. The figure shows planning fused into Dispatch. By
+default, a standalone plan runs on the compute partition and also joins
+at Combine.
+
+![Online ECO replica planning, dispatch, expert compute, and combine on two Green Contexts](assets/fp8_fp4_gc_moe_eco.png)
 
 **`nvfp4_nvfp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
 roles on two Green Contexts; combine joins both.
@@ -141,6 +146,13 @@ allocation, weight transform and execution interfaces.
 | `get_block_m_for_gc_moe` | Query the token block size for SM100 and SM120 shared-input scale staging. |
 | `get_symm_buffer_for_gc_moe` | Allocate and rendezvous the symmetric input and workspace buffers. |
 | `transform_weights_for_gc_moe` | Convert quantized routed or shared weights to the required layout. |
+| `GCECOSymmBuffer` | Own ECO input views, peer addresses and workspace storage. |
+| `fp8_fp4_gc_moe_eco` | Write routed and optional fused shared-expert outputs into `y`, using online replica quotas when `eco_meta` is supplied. |
+| `get_block_m_for_gc_moe_eco` | Query the routed Block M, or pass `shared=True` for the shared-expert Block M. |
+| `get_symm_buffer_for_gc_moe_eco` | Allocate and rendezvous the symmetric workspace for the physical routed slots. |
+| `transform_weights_for_gc_moe_eco` | Pack slot-ordered routed FP4 or shared FP8 weights and scales. |
+| `build_eco_meta` | Pack a physical-to-logical expert placement into an `EcoMeta` tensor. |
+| `validate_eco_meta` | Validate packed ECO routing tables and their workspace geometry. |
 | `NVFP4GCSymmBuffer` | Own NVFP4 input views, activation scales, peer addresses and workspace storage. |
 | `nvfp4_nvfp4_gc_moe` | Write routed NVFP4 expert output, optionally including FP8 shared experts, into `y`. |
 | `get_block_m_for_gc_moe_nvfp4` | Return `(routed_m, shared_m)` for the local token count. Producers writing `shared_l1_acts_sf` directly use `shared_m` for the within-tile row permutation. |
@@ -322,7 +334,7 @@ If you use GC MoE in your research, please cite:
 
 ```bibtex
 @misc{gcmoe2026,
-  title = {{GC MoE}: Low-Precision Mixture-of-Experts Decode for {NVIDIA GPUs} and {Sail PPUs}},
+  title = {{GC MoE} accelerates mixture-of-experts inference with low-precision decode and real-time load balance for {NVIDIA GPUs} and {Sail PPUs}.},
   author = {{Alibaba Group}},
   year = {2026},
   publisher = {GitHub},

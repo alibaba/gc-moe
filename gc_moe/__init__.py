@@ -13,6 +13,15 @@ _BACKENDS = {
         'get_symm_buffer_for_gc_moe',
         'transform_weights_for_gc_moe',
     ),
+    '.gc_eco': (
+        'GCECOSymmBuffer',
+        'fp8_fp4_gc_moe_eco',
+        'get_block_m_for_gc_moe_eco',
+        'get_symm_buffer_for_gc_moe_eco',
+        'transform_weights_for_gc_moe_eco',
+        'build_eco_meta',
+        'validate_eco_meta',
+    ),
     '.nvfp4_gc': (
         'NVFP4GCSymmBuffer',
         'nvfp4_nvfp4_gc_moe',
@@ -66,4 +75,4 @@ def __dir__():
     return sorted(set(globals()) | _EXPORTS.keys() | {name[1:] for name in _BACKENDS})
 
 
-__version__ = '0.9.0'
+__version__ = '0.10.0'
