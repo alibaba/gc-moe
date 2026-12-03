@@ -72,6 +72,29 @@ def accumulate_bf16_into_f32(acc: Float32, bf16_bits: Uint16,
 
 
 @dsl_user_op
+def popcll_u64(value: Uint64, *, loc=None, ip=None) -> Uint32:
+    count = llvm.inline_asm(
+        T.i32(), [value.ir_value(loc=loc, ip=ip)],
+        'popc.b64 $0, $1;', '=r,l', has_side_effects=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(count)
+
+
+@dsl_user_op
+def ffsll_minus1(mask: Uint64, *, loc=None, ip=None) -> Uint32:
+    """Unsigned `__ffsll(mask) - 1` for a non-zero 64-bit mask."""
+    first = llvm.inline_asm(
+        T.i32(), [mask.ir_value(loc=loc, ip=ip)],
+        '{ .reg .b32 lo, hi; .reg .b32 rlo, rhi; '
+        'mov.b64 {lo, hi}, $1; '
+        'brev.b32 rlo, lo; brev.b32 rhi, hi; '
+        'bfind.shiftamt.u32 lo, rlo; bfind.shiftamt.u32 hi, rhi; '
+        'add.u32 hi, hi, 32; min.u32 $0, lo, hi; }',
+        '=r,l', has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(first)
+
+
+@dsl_user_op
 def warp_first_set_bit(mask: Uint32, *, loc=None, ip=None) -> Uint32:
     """Unsigned __ffs(mask)-1, including UINT_MAX for an empty mask."""
     lane = llvm.inline_asm(
@@ -160,3 +183,18 @@ def sync_activation(*, loc=None, ip=None):
 def sync_weight(*, loc=None, ip=None):
     llvm.inline_asm(None, [], 'bar.sync 4, 64;', '~{memory}',
                     has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def read_globaltimer(*, loc=None, ip=None) -> Uint64:
+    """Device-wide nanosecond timer (ECO timeline trace)."""
+    return Uint64(llvm.inline_asm(T.i64(), [], 'mov.u64 $0, %globaltimer;', '=l',
+                                  has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                                  loc=loc, ip=ip))
+
+
+@dsl_user_op
+def prefetch_global_l2(ptr, *, loc=None, ip=None) -> None:
+    """Prefetch the line holding `ptr` into L2."""
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value()], 'prefetch.global.L2 [$0];', 'l',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)

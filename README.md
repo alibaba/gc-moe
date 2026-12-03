@@ -23,7 +23,7 @@ Test procedures, benchmark configuration, and results are in the
 
 ## Operator overview
 
-SM100 and SM103 provide the general FP8/FP4, NVFP4 and Kimi K3 operators.
+SM100 and SM103 provide the general FP8/FP4, online ECO, NVFP4 and Kimi K3 operators.
 SM90 and SM120 each have a dedicated operator. Each CUDA figure shows (a) the
 work of every graph role and (b) how the roles overlap across the two Green
 Contexts: solid bars are role execution, dashed arrows completion joins and
@@ -33,6 +33,15 @@ dotted arrows data gates.
 roles on two Green Contexts; combine joins both.
 
 ![Roles and Green Context parallelism of fp8_fp4_gc_moe on SM100](assets/fp8_fp4_gc_moe.png)
+
+**`fp8_fp4_gc_moe_eco`** — SM100 (compute capabilities 10.0 and 10.3), with
+online replica quotas based on the live logical routes and a prepacked
+`EcoMeta` placement. Dispatch and Compute overlap single-copy work with
+replica planning. The figure shows planning fused into Dispatch. By
+default, a standalone plan runs on the compute partition and also joins
+at Combine.
+
+![Online ECO replica planning, dispatch, expert compute, and combine on two Green Contexts](assets/fp8_fp4_gc_moe_eco.png)
 
 **`nvfp4_nvfp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
 roles on two Green Contexts; combine joins both.
