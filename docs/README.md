@@ -4,11 +4,7 @@
 
 ## Performance
 
-Decode latency comparing GC MoE with the baselines in the linked reports using graph replay.
-Kimi K3 on GB200 covers EP8, EP16 and EP32 at 1–128 tokens per rank. The other
-decode sweeps cover 1–256 tokens per rank. Total tokens equal the per-rank count
-multiplied by the number of ranks. The figures use the measurements recorded in the
-linked reports.
+Decode latency comparing GC MoE with the baselines in the linked reports using graph replay. Kimi K3 on GB200 covers EP8, EP16 and EP32 at 1–128 tokens per rank. The other decode sweeps cover 1–256 tokens per rank. Total tokens equal the per-rank count multiplied by the number of ranks. The figures use the measurements recorded in the linked reports.
 
 ### Hopper
 
@@ -48,8 +44,7 @@ DSV4.1-Flash on eight NVIDIA L20Z (H100) GPUs.
 
 #### B300 / L20D
 
-On eight NVIDIA L20D (B300) GPUs, the FP8/FP4 results cover GLM5.2 and DSV4.1-Flash.
-The NVFP4 results cover MiniMax M3.1 Flash and GLM-5.2.
+On eight NVIDIA L20D (B300) GPUs, the FP8/FP4 results cover GLM5.2 and DSV4.1-Flash. The NVFP4 results cover MiniMax M3.1 Flash and GLM-5.2.
 
 ##### Routed experts (non-SE)
 
@@ -147,26 +142,17 @@ DSV4-Flash and DSV4.1-Flash on ZW-M890P PPUs. The linked reports cover EP8 and E
 
 ##### W4A8 routed decode
 
-[W4A8 routed experts](ppu/zw-m890p_w4a8_gc_moe.md) and
-[W4A8 with fused W8A8 PTPC shared experts](ppu/zw-m890p_w4a8_gc_moe_se.md).
+[W4A8 routed experts](ppu/zw-m890p_w4a8_gc_moe.md) and [W4A8 with fused W8A8 PTPC shared experts](ppu/zw-m890p_w4a8_gc_moe_se.md).
 
 ## Tests and benchmarks
 
 Set up the target environment using the [installation guide](../README.md#installation).
 
-The `tests/` and `benchmarks/` directories group suites by backend under
-`sm90/`, `sm100/`, `sm120/`, and `ppu/`. The Blackwell FP8/FP4, NVFP4,
-and Kimi K3 suites are under `sm100/`.
+The `tests/` and `benchmarks/` directories group suites by backend under `sm90/`, `sm100/`, `sm120/`, and `ppu/`. The Blackwell FP8/FP4, NVFP4, and Kimi K3 suites are under `sm100/`.
 
-[requirements.txt](../requirements.txt) pins the standard CUDA build, runtime,
-test and benchmark environment, including DeepGEMM 2.8.2. The SM100 FP8/FP4
-comparison requires a DeepGEMM build whose `fp8_fp4_mega_moe` accepts
-`activation_alpha`. Hopper comparisons require `sm90_fp8_fp4_mega_moe`.
+[requirements.txt](../requirements.txt) pins the standard CUDA build, runtime, test and benchmark environment, including DeepGEMM 2.8.2. The SM100 FP8/FP4 comparison requires a DeepGEMM build whose `fp8_fp4_mega_moe` accepts `activation_alpha`. Hopper comparisons require `sm90_fp8_fp4_mega_moe`.
 
-The SM100 FP8/FP4 suites below use `deep_gemm.fp8_fp4_mega_moe` as the baseline,
-with separate input buffers and weight transforms for each operator.
-Activate the Python environment for the tests and run these commands from the
-repository root. Set `GC_MOE_PYTHON_BIN` to use that environment's interpreter.
+The SM100 FP8/FP4 suites below use `deep_gemm.fp8_fp4_mega_moe` as the baseline, with separate input buffers and weight transforms for each operator. Activate the Python environment for the tests and run these commands from the repository root. Set `GC_MOE_PYTHON_BIN` to use that environment's interpreter.
 
 ```bash
 export GC_MOE_PYTHON_BIN="$(command -v python)"
@@ -175,10 +161,7 @@ bash scripts/run.sh 8 both
 bash scripts/run_se.sh 8 both
 ```
 
-See [the routed-expert test](../tests/sm100/test_gc_moe.py) for quantization, distributed
-initialization and Eager/CUDA Graph execution.
-For complete shared-weight preparation and an independent mathematical
-reference, see [the SE test](../tests/sm100/test_gc_moe_se.py).
+See [the routed-expert test](../tests/sm100/test_gc_moe.py) for quantization, distributed initialization and Eager/CUDA Graph execution. For complete shared-weight preparation and an independent mathematical reference, see [the SE test](../tests/sm100/test_gc_moe_se.py).
 
 Both scripts default to the following model presets:
 
@@ -187,8 +170,7 @@ Both scripts default to the following model presets:
 | `glm5.2` | 6144 | 2048 | 256 | 8 | 1 | 128 |
 | `dsv4.1-flash` | 5120 | 2304 | 384 | 6 | 1 | 32 |
 
-The stages are `test`, `bench` and `both`. Select models with `--models` and
-accuracy categories with `--test-categories`:
+The stages are `test`, `bench` and `both`. Select models with `--models` and accuracy categories with `--test-categories`:
 
 ```bash
 bash scripts/run.sh 8 test --models glm5.2 --test-categories default
@@ -197,36 +179,27 @@ bash scripts/run.sh 8 test --models glm5.2 --test-categories asymmetric
 bash scripts/run_se.sh 8 bench --models glm5.2
 ```
 
-The SM100 K3 tests use the complete Kimi K3 routed and shared-expert output.
-Use `--baseline sglang` (the default) or `--baseline vllm` with the
-corresponding environment documented in the [K3 test](../tests/sm100/test_gc_moe_k3.py).
+The SM100 K3 tests use the complete Kimi K3 routed and shared-expert output. Use `--baseline sglang` (the default) or `--baseline vllm` with the corresponding environment documented in the [K3 test](../tests/sm100/test_gc_moe_k3.py).
 
 ```bash
 bash scripts/run_k3.sh 8 both
 ```
 
-Use the NVFP4 wrappers for the MiniMax M3.1 Flash and GLM-5.2 presets.
-The routed wrapper includes FlashInfer MegaMoE by default. Pass `--mega-only`
-to compare GC MoE with DeepGEMM Mega MoE.
+Use the NVFP4 wrappers for the MiniMax M3.1 Flash and GLM-5.2 presets. The routed wrapper includes FlashInfer MegaMoE by default. Pass `--mega-only` to compare GC MoE with DeepGEMM Mega MoE.
 
 ```bash
 bash scripts/run_nvfp4.sh 8 both
 bash scripts/run_nvfp4_se.sh 8 both
 ```
 
-The SM90 wrappers use the DSV4.1-Flash preset. Pass `--gc-only` when the
-DeepGEMM build lacks the SM90 comparison kernels. The SE wrapper then tests
-the fused shared expert against the independent reference and times the fused
-operator. The DeepGEMM quantization utilities are still required.
+The SM90 wrappers use the DSV4.1-Flash preset. Pass `--gc-only` when the DeepGEMM build lacks the SM90 comparison kernels. The SE wrapper then tests the fused shared expert against the independent reference and times the fused operator. The DeepGEMM quantization utilities are still required.
 
 ```bash
 bash scripts/run_sm90.sh 4 both --gc-only
 bash scripts/run_sm90_se.sh 4 both --gc-only
 ```
 
-The SM120 benchmarks use FlashInfer Cake MegaMoE and optionally FlashInfer
-CuTe DSL W4A8 MegaMoE for routed experts. Pass `--arms gc` to the benchmark
-stage when FlashInfer is unavailable.
+The SM120 benchmarks use FlashInfer Cake MegaMoE and optionally FlashInfer CuTe DSL W4A8 MegaMoE for routed experts. Pass `--arms gc` to the benchmark stage when FlashInfer is unavailable.
 
 ```bash
 bash scripts/run_sm120.sh 8 test
@@ -234,10 +207,7 @@ bash scripts/run_sm120.sh 8 bench --arms baseline,cake,gc
 bash scripts/run_sm120_se.sh 8 both
 ```
 
-Use the Sail SDK 2.2.0 environment for the PPU runners. Both runners accept
-`--model dsv4-flash` and `--model dsv4.1-flash`. Pass `--w4a4` (the default)
-or `--w4a8` before the test or benchmark arguments to select routed precision.
-See the [W4A8 PPU setup](ppu/zw-m890p_w4a8_gc_moe.md).
+Use the Sail SDK 2.2.0 environment for the PPU runners. Both runners accept `--model dsv4-flash` and `--model dsv4.1-flash`. Pass `--w4a4` (the default) or `--w4a8` before the test or benchmark arguments to select routed precision. See the [W4A8 PPU setup](ppu/zw-m890p_w4a8_gc_moe.md).
 
 ```bash
 bash scripts/run_ppu.sh test --w4a4 --model dsv4-flash --mask --asymmetric
@@ -247,11 +217,36 @@ bash scripts/run_ppu_se.sh bench --w4a4 --model dsv4-flash --warmup 20 --iters 1
 bash scripts/run_ppu_se.sh bench --w4a8 --model dsv4.1-flash --warmup 20 --iters 100 --repeats 13
 ```
 
+### Online ECO load balancing
+
+The SM100 and SM103 ECO interfaces support routed experts and optional fused shared experts. The public entry points are exported from `gc_moe`. The [ECO operator flow](../assets/fp8_fp4_gc_moe_eco.png) shows the planner fused into Dispatch. A separate planner reserves two compute SMs if Dispatch falls short of the warp or shared-memory requirements for fusion.
+
+| Interface | Purpose |
+| --- | --- |
+| `get_symm_buffer_for_gc_moe_eco` | Allocate the symmetric workspace for the total number of physical routed slots. |
+| `transform_weights_for_gc_moe_eco` | Pack slot-ordered routed FP4 weights or shared FP8 weights for the operator. |
+| `build_eco_meta` | Pack the rank-major physical-to-logical expert map into an `EcoMeta` tensor. |
+| `validate_eco_meta` | Validate the packed routing tables and their workspace geometry. |
+| `get_block_m_for_gc_moe_eco` | Query the routed token block size, or pass `shared=True` for the shared token block size. |
+| `fp8_fp4_gc_moe_eco` | Route tokens to available expert replicas and write the routed and optional fused shared output into `y`. |
+
+Use `eco_rebalance_place` from `gc_moe.eco` to place single-copy slots before replicas on each rank. Build metadata with `build_eco_meta(phy2log, num_ranks, num_logical, device)` and pass it as `eco_meta` when launching the operator. Stage logical expert IDs in `topk_idx`. Use distinct IDs per token and the same live token count on every rank. Warm up before CUDA Graph capture. When the placement changes, retire graphs captured with the old placement and call `sym_buffer.release_cached_launches()` on each workspace wrapper that used it. This waits for in-flight work and releases the wrapper's prepared weights, metadata and child graphs. Repack weights for the new slot order, rebuild the metadata, then warm up and recapture. `sym_buffer.destroy()` also releases the cached launches after its graphs have been retired.
+
+For fused shared experts, allocate with `num_shared_experts` and pass the separately packed `shared_l1_weights` and `shared_l2_weights`. Stage `shared_l1_acts_sf` using the block size returned by `get_block_m_for_gc_moe_eco(..., shared=True)` for the current token count. For single-wave selection, also pass `hidden`, `intermediate`, `num_shared_experts`, and the logical expert count as `eco_logical_experts` so the query accounts for the standalone planner's SMs. Pass the returned value as `shared_block_m` at launch to match the staged scale layout. An explicit value is required when reserving SMs changes the automatic shared Block M. Routed selection uses `block_m`, then `GC_MOE_BLOCK_M`, then `GC_MOE_BLOCK_M_TABLE` and the heuristic. For shared experts, `shared_block_m` takes precedence over `GC_MOE_SHARED_BLOCK_M` and automatic selection.
+
+```bash
+# Non-SE, followed by fused SE: accuracy and performance on four GPUs.
+bash scripts/run_eco.sh 4 both
+bash scripts/run_eco_se.sh 4 both
+```
+
+The four-rank accuracy suites cover metadata, small token counts, hot routing and fused output. See the [routed-expert test](../tests/sm100/test_gc_moe_eco.py) and [shared-expert test](../tests/sm100/test_gc_moe_eco_se.py). Run `python tests/sm100/test_gc_moe_eco.py` for the CPU placement and metadata checks.
+
+Both launchers accept `test`, `bench` and `both`. The benchmarks use the `glm5.2` and `dsv4.1-flash` presets above and compare plain GC with online ECO under synthetic skewed routing. Select a preset with `--models`. For a real trace, select its model preset and pass `--routing-trace trace.npy --mode plain:plain:LOGICAL --mode eco:eco:PHYSICAL:placement.npy`. The trace has shape `[calls, ranks, tokens_per_rank, topk]` and the placement array has shape `[layers, physical_experts]`. Pass `--check` to compare every sampled call against plain GC.
+
 ### Test and benchmark configuration
 
-The defaults below are for `scripts/run.sh`. The Sail runners use
-`GC_MOE_NUM_PPUS` for the number of PPUs per node (default `8`) and
-`GC_MOE_PYTHON_BIN` for the interpreter (default `python`).
+The defaults below are for `scripts/run.sh`. The Sail runners use `GC_MOE_NUM_PPUS` for the number of PPUs per node (default `8`) and `GC_MOE_PYTHON_BIN` for the interpreter (default `python`).
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
@@ -269,6 +264,4 @@ The defaults below are for `scripts/run.sh`. The Sail runners use
 | `GC_MOE_RESULT_SUFFIX` | Empty | Append a suffix to result filenames. |
 | `GC_MOE_SE_MODE` | `0` | Enable shared-expert launch arguments. |
 
-`scripts/run_se.sh` sets the SE entry points, result suffix and mode. CUDA,
-NCCL, PyTorch and torchrun retain their standard environment variable names,
-such as `CUDA_VISIBLE_DEVICES`, `NCCL_DEBUG`, `LOCAL_RANK` and `MASTER_PORT`.
+`scripts/run_se.sh` sets the SE entry points, result suffix and mode. CUDA, NCCL, PyTorch and torchrun retain their standard environment variable names, such as `CUDA_VISIBLE_DEVICES`, `NCCL_DEBUG`, `LOCAL_RANK` and `MASTER_PORT`.

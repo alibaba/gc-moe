@@ -167,7 +167,8 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
                      shared_weight_gran_k: cutlass.Constexpr,
                      has_shared: cutlass.Constexpr,
                      reuse_descriptors: cutlass.Constexpr,
-                     shared_bf16: cutlass.Constexpr = False) -> None:
+                     shared_bf16: cutlass.Constexpr = False,
+                     shared_sf_block_m: cutlass.Constexpr = 0) -> None:
     """Issue the reference swapped-A/B 2CTA mixed MMA for one K128 stage.
 
     The caller has already completed the stage's TMA G2S and mbarrier wait.
@@ -200,16 +201,24 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
                 mma_f16_2cta(weight_desc, activation_desc, accum_tmem,
                               accumulate, instr_desc_base)
         else:
+            sh_sf_m = shared_sf_block_m if shared_sf_block_m > 0 else sf_block_m
+            storage_sf_m = max(sf_block_m, sh_sf_m)
             activation_sf_start = Uint32(
-                (Uint32((activation_sf_smem + stage_idx * sf_block_m).toint()) >>
+                (Uint32((activation_sf_smem + stage_idx * storage_sf_m).toint()) >>
                  Uint32(4)))
             activation_sf_desc = sf_desc_hi | Uint64(activation_sf_start)
             utccp_sf_4x32_2cta(activation_sf_desc, activation_sf_tmem)
-            if cutlass.const_expr(sf_block_m > 128):
-                activation_sf_desc = sf_desc_hi | Uint64(
-                    activation_sf_start + Uint32(32))
-                utccp_sf_4x32_2cta(activation_sf_desc,
-                                   activation_sf_tmem + Uint32(4))
+            if cutlass.const_expr(storage_sf_m > 128):
+                need_second_sf = (
+                    (is_shared != Uint32(0)) if (sh_sf_m > 128 and sf_block_m <= 128) else
+                    (is_shared == Uint32(0)) if (sf_block_m > 128 and sh_sf_m <= 128) else
+                    True
+                )
+                if need_second_sf:
+                    activation_sf_desc = sf_desc_hi | Uint64(
+                        activation_sf_start + Uint32(32))
+                    utccp_sf_4x32_2cta(activation_sf_desc,
+                                       activation_sf_tmem + Uint32(4))
             copy_weight_sf = True
             if cutlass.const_expr(has_shared and shared_weight_gran_k == 128):
                 copy_weight_sf = (is_shared == Uint32(0) or

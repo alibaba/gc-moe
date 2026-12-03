@@ -1,79 +1,50 @@
-# GC MoE
+# GC (Green Context) MoE
 
-GC MoE accelerates mixture-of-experts inference with low-precision decode kernels for NVIDIA GPUs and Sail PPUs.
+GC MoE accelerates mixture-of-experts inference with low-precision decode and real-time load balance for NVIDIA GPUs and Sail PPUs.
 
-GC MoE provides expert-parallel mixture-of-experts (MoE) decode operators for
-NVIDIA GPUs and Sail PPUs. The operators dispatch tokens to routed experts
-and combine routed and optional fused shared-expert outputs into BF16 results.
+The CuTe DSL backend uses Green Contexts and CUDA Graphs to overlap token dispatch with Tensor Core computation. It supports FP8/FP4 decode on Hopper and Blackwell. On Blackwell, it also supports NVFP4, a dedicated Kimi K3 path with BF16 shared experts, and ECO for real-time expert load balancing.
 
-The CuTe DSL backend uses CUDA Graphs and Green Contexts to overlap token
-dispatch with Tensor Core computation. It supports FP8/FP4 decode on Hopper
-and Blackwell, and adds NVFP4 and a dedicated Kimi K3 path with BF16 shared
-experts on Blackwell.
+On Sail ZW-M890P, the backend uses Tensor Cells for W4A4 and W4A8 routed decode. An optional fused W8A8 PTPC shared expert can run on a side stream alongside routed computation.
 
-On Sail ZW-M890P, the backend uses Tensor Cells for W4A4 and W4A8 routed decode.
-An optional fused W8A8 PTPC shared expert can run on a side stream alongside
-routed computation.
+Both backends ship in a single Python wheel and JIT-compile their kernels on first use.
 
-Both backends ship in a single Python wheel and JIT-compile their kernels on
-first use.
-
-Test procedures, benchmark configuration, and results are in the
-[accuracy and performance guide](docs/README.md).
+Test procedures, benchmark configuration, and results are in the [accuracy and performance guide](docs/README.md).
 
 ## Operator overview
 
-SM100 and SM103 provide the general FP8/FP4, NVFP4 and Kimi K3 operators.
-SM90 and SM120 each have a dedicated operator. Each CUDA figure shows (a) the
-work of every graph role and (b) how the roles overlap across the two Green
-Contexts: solid bars are role execution, dashed arrows completion joins and
-dotted arrows data gates.
+SM100 and SM103 provide the general FP8/FP4, online ECO, NVFP4 and Kimi K3 operators. SM90 and SM120 each have a dedicated operator. Each CUDA figure shows (a) the work of every graph role and (b) how the roles overlap across the two Green Contexts: solid bars are role execution, dashed arrows completion joins and dotted arrows data gates.
 
-**`fp8_fp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
-roles on two Green Contexts; combine joins both.
+**`fp8_fp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three roles on two Green Contexts; combine joins both.
 
 ![Roles and Green Context parallelism of fp8_fp4_gc_moe on SM100](assets/fp8_fp4_gc_moe.png)
 
-**`nvfp4_nvfp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
-roles on two Green Contexts; combine joins both.
+**`fp8_fp4_gc_moe_eco`** — SM100 (compute capabilities 10.0 and 10.3), with online replica quotas based on the live logical routes and a prepacked `EcoMeta` placement. Dispatch and Compute overlap single-copy work with replica planning. The figure shows the planner fused into Dispatch. If Dispatch falls short of the warp or shared-memory requirements for fusion, the planner runs separately on the compute partition and joins at Combine.
+
+![Online ECO replica planning, dispatch, expert compute, and combine on two Green Contexts](assets/fp8_fp4_gc_moe_eco.png)
+
+**`nvfp4_nvfp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three roles on two Green Contexts; combine joins both.
 
 ![NVFP4 dispatch, routed and shared compute, and combine on two Green Contexts](assets/nvfp4_nvfp4_gc_moe.png)
 
-**`fp8_fp4_gc_moe_k3`** — SM100 (compute capabilities 10.0 and 10.3), five
-base roles for live input rows. Front feeds Router, and Router feeds Dispatch.
-On Green Contexts, Compute waits for Front completion unless early shared
-enables a programmatic dependency. Finalize joins Dispatch and Compute. If Routed Assist runs,
-it follows Dispatch and Finalize joins Assist and Compute. Split-K adds a
-Reduce node after Finalize. A rank with zero physical input rows runs Dispatch,
-Compute and Finalize to publish and retire the workspace.
+**`fp8_fp4_gc_moe_k3`** — SM100 (compute capabilities 10.0 and 10.3), five base roles for live input rows. Front feeds Router, and Router feeds Dispatch. On Green Contexts, Compute waits for Front completion unless early shared enables a programmatic dependency. Finalize joins Dispatch and Compute. If Routed Assist runs, it follows Dispatch and Finalize joins Assist and Compute. Split-K adds a Reduce node after Finalize. A rank with zero physical input rows runs Dispatch, Compute and Finalize to publish and retire the workspace.
 
 ![Roles and Green Context parallelism of fp8_fp4_gc_moe_k3 on SM100](assets/fp8_fp4_gc_moe_k3.png)
 
-**`sm90_fp8_fp4_gc_moe`** — SM90 (`sm_90a`), five roles on two Green
-Contexts with the shared-expert phase split into dedicated L1 and L2 GEMM
-roles in the split schedule shown. On Green Contexts, Dispatch and SE L1 can
-start independently. A bounded SE L2 can use a launch-order edge from SE L1. Combine joins all local producers.
+**`sm90_fp8_fp4_gc_moe`** — SM90 (`sm_90a`), five roles on two Green Contexts with the shared-expert phase split into dedicated L1 and L2 GEMM roles in the split schedule shown. On Green Contexts, Dispatch and SE L1 can start independently. A bounded SE L2 can use a launch-order edge from SE L1. Combine joins all local producers.
 
 ![Roles and Green Context parallelism of sm90_fp8_fp4_gc_moe on SM90](assets/sm90_fp8_fp4_gc_moe.png)
 
-**`sm120_fp8_fp4_gc_moe`** — SM120 (compute capability 12.0), three roles on
-two Green Contexts. Dispatch and Compute are independent graph roots in
-Green mode. Routed Compute waits for the expert counters from Dispatch.
+**`sm120_fp8_fp4_gc_moe`** — SM120 (compute capability 12.0), three roles on two Green Contexts. Dispatch and Compute are independent graph roots in Green mode. Routed Compute waits for the expert counters from Dispatch.
 
 ![Roles and Green Context parallelism of sm120_fp8_fp4_gc_moe on SM120](assets/sm120_fp8_fp4_gc_moe.png)
 
-The Sail diagrams show the main stream and an optional shared expert on a side
-stream when the scheduler overlaps the two.
+The Sail diagrams show the main stream and an optional shared expert on a side stream when the scheduler overlaps the two.
 
-**`ppu_fp4_fp4_gc_moe`** runs W4A4 routed experts on Sail ZW-M890P. The W1
-epilogue applies the route weight before requantizing the SwiGLU output to
-MXFP4 for W2.
+**`ppu_fp4_fp4_gc_moe`** runs W4A4 routed experts on Sail ZW-M890P. The W1 epilogue applies the route weight before requantizing the SwiGLU output to MXFP4 for W2.
 
 ![W4A4 PPU dispatch, routed and shared compute, and combine on Sail streams](assets/ppu_fp4_fp4_gc_moe.png)
 
-**`ppu_fp8_fp4_gc_moe`** runs W4A8 routed experts on Sail ZW-M890P. W2
-consumes per-token FP8 activations, and Combine applies the route weights to
-the returned BF16 rows.
+**`ppu_fp8_fp4_gc_moe`** runs W4A8 routed experts on Sail ZW-M890P. W2 consumes per-token FP8 activations, and Combine applies the route weights to the returned BF16 rows.
 
 ![W4A8 PPU dispatch, routed and shared compute, and combine on Sail streams](assets/ppu_fp8_fp4_gc_moe.png)
 
@@ -101,9 +72,7 @@ The CUDA package versions are pinned in [requirements.txt](requirements.txt).
 
 ### Installation
 
-The same wheel contains both backends. Run the installation commands from the
-repository root. For CUDA, install the pinned dependencies from
-`requirements.txt`.
+The same wheel contains both backends. Run the installation commands from the repository root. For CUDA, install the pinned dependencies from `requirements.txt`.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -118,21 +87,13 @@ bash build.sh
 python -m pip install dist/*.whl
 ```
 
-`build.sh` uses `python` from `PATH` and replaces the existing `build/`, `dist/`
-and package metadata directories. Kernel compilation happens when the operator
-first encounters a new configuration. The CUDA JIT uses the assembler at
-`/usr/local/cuda/bin/ptxas` by default. Set `GC_MOE_PTXAS` to select another
-assembler compatible with the generated PTX.
+`build.sh` uses `python` from `PATH` and replaces the existing `build/`, `dist/` and package metadata directories. Kernel compilation happens when the operator first encounters a new configuration. The CUDA JIT uses the assembler at `/usr/local/cuda/bin/ptxas` by default. Set `GC_MOE_PTXAS` to select another assembler compatible with the generated PTX.
 
-For editable development, use `python -m pip install -e .` instead of installing
-the wheel. Wheel versions include the Git revision for a clean tree, or
-`+local` for a dirty tree or a source copy without Git metadata. Set
-`GC_MOE_USE_LOCAL_VERSION=0` to build the plain public version.
+For editable development, use `python -m pip install -e .` instead of installing the wheel. Wheel versions include the Git revision for a clean tree, or `+local` for a dirty tree or a source copy without Git metadata. Set `GC_MOE_USE_LOCAL_VERSION=0` to build the plain public version.
 
 ## Interfaces
 
-The public entry points are exported from `gc_moe`. SM100 and SM103 use the following
-allocation, weight transform and execution interfaces.
+The public entry points are exported from `gc_moe`. SM100 and SM103 use the following allocation, weight transform and execution interfaces.
 
 | Interface | Purpose |
 | --- | --- |
@@ -141,6 +102,13 @@ allocation, weight transform and execution interfaces.
 | `get_block_m_for_gc_moe` | Query the token block size for SM100 and SM120 shared-input scale staging. |
 | `get_symm_buffer_for_gc_moe` | Allocate and rendezvous the symmetric input and workspace buffers. |
 | `transform_weights_for_gc_moe` | Convert quantized routed or shared weights to the required layout. |
+| `GCECOSymmBuffer` | Own ECO input views, peer addresses and workspace storage. |
+| `fp8_fp4_gc_moe_eco` | Write routed and optional fused shared-expert outputs into `y`, using online replica quotas when `eco_meta` is supplied. |
+| `get_block_m_for_gc_moe_eco` | Query the routed Block M, or pass `shared=True` for the shared-expert Block M. |
+| `get_symm_buffer_for_gc_moe_eco` | Allocate and rendezvous the symmetric workspace for the physical routed slots. |
+| `transform_weights_for_gc_moe_eco` | Pack slot-ordered routed FP4 or shared FP8 weights and scales. |
+| `build_eco_meta` | Pack a physical-to-logical expert placement into an `EcoMeta` tensor. |
+| `validate_eco_meta` | Validate packed ECO routing tables and their workspace geometry. |
 | `NVFP4GCSymmBuffer` | Own NVFP4 input views, activation scales, peer addresses and workspace storage. |
 | `nvfp4_nvfp4_gc_moe` | Write routed NVFP4 expert output, optionally including FP8 shared experts, into `y`. |
 | `get_block_m_for_gc_moe_nvfp4` | Return `(routed_m, shared_m)` for the local token count. Producers writing `shared_l1_acts_sf` directly use `shared_m` for the within-tile row permutation. |
@@ -170,8 +138,7 @@ SM120 (compute capability 12.0) has separate interfaces.
 | `get_symm_buffer_for_gc_moe_sm120` | Allocate and rendezvous the SM120 workspace. |
 | `transform_weights_for_gc_moe_sm120` | Convert quantized routed or shared weights for SM120. |
 
-The Sail ZW-M890P interfaces are available from `gc_moe.ppu_gc` and
-re-exported by `gc_moe`.
+The Sail ZW-M890P interfaces are available from `gc_moe.ppu_gc` and re-exported by `gc_moe`.
 
 | Interface | Purpose |
 | --- | --- |
@@ -181,23 +148,13 @@ re-exported by `gc_moe`.
 | `get_symm_buffer_for_gc_moe_ppu` | Allocate a PPU workspace for the selected routed precision and expert-parallel group. |
 | `transform_weights_for_gc_moe_ppu` | Pack routed MXFP4 weights or W8A8 PTPC shared weights into the Tensor Cell layout. |
 
-Pack each routed weight set once with
-`transform_weights_for_gc_moe_ppu(..., routed_precision=workspace.routed_precision)`.
-Stage activations, scales and top-k routes into the workspace before decode.
-All ranks call decode in the same order with a common `num_tokens_bound`.
-The scheduler selects tiles using the expert geometry and that bound.
+Pack each routed weight set once with `transform_weights_for_gc_moe_ppu(..., routed_precision=workspace.routed_precision)`. Stage activations, scales and top-k routes into the workspace before decode. All ranks call decode in the same order with a common `num_tokens_bound`. The scheduler selects tiles using the expert geometry and that bound.
 
-For a W8A8 PTPC shared expert, allocate the workspace with
-`num_shared_experts=1` and `shared_fp8_fp8_ptpc=True`. Pass E4M3 weights and FP32
-per-channel scales to the packer with `routed_precision` omitted. Supply the
-packed pairs as `shared_l1_weights` and `shared_l2_weights` to either decode API.
-See the [W4A8 PPU API example](docs/ppu/zw-m890p_w4a8_gc_moe.md).
+For a W8A8 PTPC shared expert, allocate the workspace with `num_shared_experts=1` and `shared_fp8_fp8_ptpc=True`. Pass E4M3 weights and FP32 per-channel scales to the packer with `routed_precision` omitted. Supply the packed pairs as `shared_l1_weights` and `shared_l2_weights` to either decode API. See the [W4A8 PPU API example](docs/ppu/zw-m890p_w4a8_gc_moe.md).
 
 ### Input contract
 
-For `fp8_fp4_gc_moe`, let `H` and `I` be the hidden and intermediate sizes,
-`E` the total routed experts, `P` the number of ranks, and `T = y.shape[0]`
-the local token count.
+For `fp8_fp4_gc_moe`, let `H` and `I` be the hidden and intermediate sizes, `E` the total routed experts, `P` the number of ranks, and `T = y.shape[0]` the local token count.
 
 | Tensor | Shape | Type |
 | --- | --- | --- |
@@ -208,29 +165,15 @@ the local token count.
 | `y` | `[T, H]` | Contiguous `torch.bfloat16` |
 | `cumulative_local_expert_recv_stats` (optional) | `[E / P]` | Contiguous `torch.int32`, zero before a new accumulation interval |
 
-Use CUDA tensors with `recipe=(1, 1, 32)` and `activation='swiglu'`. Use a
-positive `H` divisible by 256 and a positive `I` divisible by 128 with
-`I <= 4096`. Distribute `E <= 2048` evenly across ranks with at most 512 experts
-per rank. Require `topk >= 1` and `topk + bool(num_shared_experts) <= 32`.
-Use `buffer.num_max_tokens_per_rank` for the actual workspace capacity.
-See the [host interface](gc_moe/apis/gc_moe.py) for layout and alignment checks.
+Use CUDA tensors with `recipe=(1, 1, 32)` and `activation='swiglu'`. Use a positive `H` divisible by 256 and a positive `I` divisible by 128 with `I <= 4096`. Distribute `E <= 2048` evenly across ranks with at most 512 experts per rank. Require `topk >= 1` and `topk + bool(num_shared_experts) <= 32`. Use `buffer.num_max_tokens_per_rank` for the actual workspace capacity. See the [host interface](gc_moe/apis/gc_moe.py) for layout and alignment checks.
 
-Pass quantized `(data, scales)` pairs to `transform_weights_for_gc_moe`.
-Routed W1 and W2 store two FP4 values per `torch.int8` byte, with contiguous
-shapes `[E / P, 2 * I, H / 2]` (gate rows first) and `[E / P, H, I / 2]`.
-Supply MN-major, TMA-aligned weight scales.
+Pass quantized `(data, scales)` pairs to `transform_weights_for_gc_moe`. Routed W1 and W2 store two FP4 values per `torch.int8` byte, with contiguous shapes `[E / P, 2 * I, H / 2]` (gate rows first) and `[E / P, H, I / 2]`. Supply MN-major, TMA-aligned weight scales.
 
-Pack each weight set once outside CUDA Graph capture and reuse the returned
-pairs. Order source writes, packing and decode across streams. Serialize use
-of each workspace, keep captured storage alive and recapture if storage or
-layout changes. Retire graphs and outstanding GPU work before destroying the
-workspace.
+Pack each weight set once outside CUDA Graph capture and reuse the returned pairs. Order source writes, packing and decode across streams. Serialize use of each workspace, keep captured storage alive and recapture if storage or layout changes. Retire graphs and outstanding GPU work before destroying the workspace.
 
 ### Routed experts
 
-Initialize the process group and select the local CUDA device before allocation.
-All ranks participate in allocation and decode. This example uses prequantized
-inputs and routed weights.
+Initialize the process group and select the local CUDA device before allocation. All ranks participate in allocation and decode. This example uses prequantized inputs and routed weights.
 
 ```python
 import torch
@@ -253,14 +196,9 @@ gc_moe.fp8_fp4_gc_moe(y, w1, w2, buffer, activation_clamp=10.0)
 
 ### Fused shared experts
 
-Set `num_shared_experts=S` and pack the shared FP8 weight pairs separately.
-The W1 and W2 inputs have shapes `[2 * S * I, H]` and `[H, S * I]`.
-Use `shared_recipe=(1, 1, 32)` or `(1, 128, 128)`. For K128 weights, expand
-the scales to one packed row per output row before packing.
+Set `num_shared_experts=S` and pack the shared FP8 weight pairs separately. The W1 and W2 inputs have shapes `[2 * S * I, H]` and `[H, S * I]`. Use `shared_recipe=(1, 1, 32)` or `(1, 128, 128)`. For K128 weights, expand the scales to one packed row per output row before packing.
 
-Shared activation scales use K32 for either recipe. Stage
-`shared_l1_acts_sf` using the block size for the current token count.
-The example below adds one shared expert using prepared K128 weights.
+Shared activation scales use K32 for either recipe. Stage `shared_l1_acts_sf` using the block size for the current token count. The example below adds one shared expert using prepared K128 weights.
 
 ```python
 se_buffer = gc_moe.get_symm_buffer_for_gc_moe(
@@ -301,8 +239,7 @@ gc_moe.fp8_fp4_gc_moe(
 
 ## Community
 
-Interested in GC MoE? Scan the QR code to join our community chat and discuss
-the project with us.
+Interested in GC MoE? Scan the QR code to join our community chat and discuss the project with us.
 
 <img src="docs/gc_chat.png" width="260" alt="GC MoE community chat QR code">
 
@@ -312,9 +249,7 @@ GC MoE is released under the [MIT License](LICENSE).
 
 ## Acknowledgments
 
-GC MoE draws inspiration from [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)
-and [FlashInfer](https://github.com/flashinfer-ai/flashinfer). Thank their
-developers for their open-source contributions.
+GC MoE draws inspiration from [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM) and [FlashInfer](https://github.com/flashinfer-ai/flashinfer). Thank their developers for their open-source contributions.
 
 ## Citation
 
@@ -322,7 +257,7 @@ If you use GC MoE in your research, please cite:
 
 ```bibtex
 @misc{gcmoe2026,
-  title = {{GC MoE}: Low-Precision Mixture-of-Experts Decode for {NVIDIA GPUs} and {Sail PPUs}},
+  title = {{GC MoE} accelerates mixture-of-experts inference with low-precision decode and real-time load balance for {NVIDIA GPUs} and {Sail PPUs}.},
   author = {{Alibaba Group}},
   year = {2026},
   publisher = {GitHub},

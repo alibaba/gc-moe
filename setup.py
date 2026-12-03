@@ -48,8 +48,8 @@ if __name__ == '__main__':
         name='gc_moe',
         version=get_package_version(),
         description=(
-            'GC MoE accelerates mixture-of-experts inference with low-precision '
-            'decode kernels for NVIDIA GPUs and Sail PPUs.'
+            'GC MoE accelerates mixture-of-experts inference with low-precision decode '
+            'and real-time load balance for NVIDIA GPUs and Sail PPUs.'
         ),
         long_description=(ROOT / 'README.md').read_text(encoding='utf-8'),
         long_description_content_type='text/markdown',

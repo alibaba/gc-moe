@@ -18,6 +18,26 @@ EVICT_LAST = 0x14F0000000000000
 
 
 @dsl_user_op
+def match_any_sync_u32(value: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Warp-synchronous match.any over all 32 lanes."""
+    out = llvm.inline_asm(T.i32(), [value.ir_value(loc=loc, ip=ip)],
+                          'match.any.sync.b32 $0, $1, 0xffffffff;', '=r,r',
+                          has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                          loc=loc, ip=ip)
+    return Uint32(out)
+
+
+@dsl_user_op
+def match_any_sync_mask_u32(mask: Uint32, value: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Return matching lanes in the runtime mask shared by all participating lanes."""
+    result = llvm.inline_asm(
+        T.i32(), [value.ir_value(loc=loc, ip=ip), mask.ir_value(loc=loc, ip=ip)],
+        'match.any.sync.b32 $0, $1, $2;', '=r,r,r',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(result)
+
+
+@dsl_user_op
 def ld_volatile_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
     address = ptr.toint(loc=loc, ip=ip).ir_value()
     value = llvm.inline_asm(T.i32(), [address],
@@ -36,6 +56,26 @@ def ld_volatile_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
 
 
 @dsl_user_op
+def warp_wait_count_u64(ptr: cute.Pointer, active: Uint32, arrivals: int, *, loc=None, ip=None) -> Uint32:
+    """Warp-collective wait for packed native counters (high word: arrivals, low word: tokens).
+
+    Every lane of a converged warp must call it; lanes with `active == 0` load nothing and return 0. The loop
+    branch is warp-uniform (vote.any): a per-lane divergent poll loop makes ptxas drop uniform-datapath code
+    for the whole kernel (role2: +750 SASS instructions and epilogue spills).
+    """
+    value = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), active.ir_value(loc=loc, ip=ip)],
+        '{ .reg .b64 packed; .reg .b32 lo, hi; .reg .pred act, pending, again; '
+        f'setp.ne.u32 act, $2, 0; mov.b32 lo, 0; mov.b32 hi, {arrivals}; '
+        'wait_count: @act ld.volatile.global.b64 packed, [$1]; @act mov.b64 {lo, hi}, packed; '
+        f'setp.ne.u32 pending, hi, {arrivals}; vote.sync.any.pred again, pending, 0xffffffff; '
+        '@again bra.uni wait_count; mov.b32 $0, lo; }',
+        '=r,l,r,~{memory}', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return Uint32(value)
+
+
+@dsl_user_op
 def ld_global_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
     """Ordinary 64-bit load for source counts after the rank rendezvous."""
     address = ptr.toint(loc=loc, ip=ip).ir_value()
@@ -44,6 +84,71 @@ def ld_global_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
                             has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
     return Uint64(value)
 
+
+@dsl_user_op
+def ld_global_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    """Ordinary (L1-cacheable) 32-bit load for a table completed before an acquire in this kernel."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value()
+    value = llvm.inline_asm(T.i32(), [address],
+                            'ld.global.u32 $0, [$1];', '=r,l',
+                            has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(value)
+
+
+@dsl_user_op
+def ld_global_u16(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    """Ordinary (L1-cacheable) 16-bit unsigned load widened to Uint32."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value()
+    value = llvm.inline_asm(
+        T.i32(), [address],
+        '{ .reg .u16 u; ld.global.u16 u, [$1]; cvt.u32.u16 $0, u; }',
+        '=r,l', has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc, ip=ip)
+    return Uint32(value)
+
+
+@dsl_user_op
+def compiler_sched_barrier(*, loc=None, ip=None) -> None:
+    """Zero-instruction scheduling barrier preventing LLVM LICM register hoisting."""
+    llvm.inline_asm(None, [], '// sched_barrier', '',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc, ip=ip)
+
+
+
+
+
+@dsl_user_op
+def ld_global_nc_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    """Read-only non-coherent (.nc) 32-bit load through the constant/texture cache."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value()
+    value = llvm.inline_asm(T.i32(), [address],
+                            'ld.global.nc.u32 $0, [$1];', '=r,l',
+                            has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(value)
+
+
+@dsl_user_op
+def prefetch_global_l2(ptr: cute.Pointer, *, loc=None, ip=None) -> None:
+    """Non-blocking L2 cache-line prefetch (zero output GPRs)."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(None, [address], 'prefetch.global.L2 [$0];', 'l',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc, ip=ip)
+
+
+
+@dsl_user_op
+def warp_light_wait_eq_u32(ptr: cute.Pointer, target: Uint32, *, loc=None, ip=None) -> None:
+    """Warp-uniform nanosleep-backed poll followed by one GPU-scope acquire load (zero extra GPR live range)."""
+    llvm.inline_asm(
+        None, [ptr.toint(loc=loc, ip=ip).ir_value(), target.ir_value(loc=loc, ip=ip)],
+        '{ .reg .u32 v; .reg .pred p; '
+        'lw_poll: ld.volatile.global.b32 v, [$0]; setp.ne.u32 p, v, $1; '
+        '@p nanosleep.u32 32; @p bra.uni lw_poll; '
+        'ld.acquire.gpu.u32 v, [$0]; }',
+        'l,r,~{memory}', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 @dsl_user_op
 def ld_peer_param_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
@@ -108,6 +213,13 @@ def red_gpu_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> N
 
 
 @dsl_user_op
+def red_gpu_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'red.gpu.global.add.u64 [$0], $1;', 'l,l',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
 def red_gpu_add_s32(ptr: cute.Pointer, value: Int32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
                     'red.gpu.global.add.s32 [$0], $1;', 'l,r',
@@ -158,6 +270,40 @@ def red_relaxed_sys_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=No
 
 
 @dsl_user_op
+def atom_sys_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> Uint32:
+    previous = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'atom.relaxed.sys.global.add.u32 $0, [$1], $2;', '=r,l,r,~{memory}',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(previous)
+
+
+@dsl_user_op
+def atom_release_gpu_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> Uint64:
+    previous = llvm.inline_asm(
+        T.i64(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'atom.release.gpu.global.add.u64 $0, [$1], $2;', '=l,l,l,~{memory}',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint64(previous)
+
+
+@dsl_user_op
+def red_release_gpu_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'red.release.gpu.global.add.u64 [$0], $1;', 'l,l',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def atom_acq_rel_gpu_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> Uint64:
+    previous = llvm.inline_asm(
+        T.i64(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'atom.acq_rel.gpu.global.add.u64 $0, [$1], $2;', '=l,l,l,~{memory}',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint64(previous)
+
+
+@dsl_user_op
 def atom_release_gpu_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> Uint32:
     previous = llvm.inline_asm(
         T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
@@ -176,6 +322,24 @@ def atom_shared_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) 
 
 
 @dsl_user_op
+def atom_shared_or_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> Uint32:
+    previous = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'atom.shared.or.b32 $0, [$1], $2;', '=r,r,r',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(previous)
+
+
+@dsl_user_op
+def atom_shared_min_u32(ptr, value: Uint32, *, loc=None, ip=None) -> Uint32:
+    previous = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'atom.shared.min.u32 $0, [$1], $2;', '=r,r,r',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(previous)
+
+
+@dsl_user_op
 def st_release_sys_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
                     'st.release.sys.global.u64 [$0], $1;', 'l,l,~{memory}',
@@ -183,9 +347,73 @@ def st_release_sys_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -
 
 
 @dsl_user_op
+def st_release_gpu_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'st.release.gpu.global.u32 [$0], $1;', 'l,r,~{memory}',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def st_release_sys_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'st.release.sys.global.u32 [$0], $1;', 'l,r',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
 def st_global_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
                     'st.global.u64 [$0], $1;', 'l,l',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def ld_shared_u16(ptr, *, loc=None, ip=None) -> Uint32:
+    """Load a 16-bit shared-memory value and widen it to u32."""
+    value = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value()],
+        '{ .reg .u16 v; ld.shared.u16 v, [$1]; cvt.u32.u16 $0, v; }',
+        '=r,r', has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(value)
+
+
+@dsl_user_op
+def st_shared_u16(ptr, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        '{ .reg .u16 v; cvt.u16.u32 v, $1; st.shared.u16 [$0], v; }',
+        'r,r', has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def ld_volatile_shared_s32(ptr, *, loc=None, ip=None) -> Int32:
+    value = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value()],
+        'ld.volatile.shared.b32 $0, [$1];', '=r,r',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Int32(value)
+
+
+@dsl_user_op
+def st_volatile_shared_s32(ptr, value: Int32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'st.volatile.shared.b32 [$0], $1;', 'r,r',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def ld_shared_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
+    value = llvm.inline_asm(T.i64(), [ptr.toint(loc=loc, ip=ip).ir_value()],
+                            'ld.shared.u64 $0, [$1];', '=l,r',
+                            has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint64(value)
+
+
+@dsl_user_op
+def st_shared_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'st.shared.u64 [$0], $1;', 'r,l',
                     has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
 
 
@@ -223,6 +451,25 @@ def st_global_u32x4(dst_gmem: cute.Pointer, value_0: Uint32,
 
 
 @dsl_user_op
+def nanosleep_u32(ns: Uint32, *, loc=None, ip=None) -> None:
+    """Back off the issuing warp for `ns` nanoseconds (spin-wait pacing)."""
+    llvm.inline_asm(
+        None, [ns.ir_value(loc=loc, ip=ip)],
+        'nanosleep.u32 $0;', 'r,~{memory}', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def bar_warp_sync(*, loc=None, ip=None) -> None:
+    """Reconverge the full warp and order memory accesses across lanes.
+
+    Needed before lane 0 publishes data written by other lanes (a release
+    store only orders the issuing thread's own prior writes)."""
+    llvm.inline_asm(None, [], 'bar.warp.sync 0xffffffff;', '',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
 def ld_global_u32x4(src: cute.Pointer, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
     """Read one aligned 16-byte source scale-factor vector."""
     words = llvm.inline_asm(
@@ -231,6 +478,30 @@ def ld_global_u32x4(src: cute.Pointer, *, loc=None, ip=None) -> tuple[Uint32, Ui
         'ld.global.v4.b32 {$0, $1, $2, $3}, [$4];',
         '=r,=r,=r,=r,l', has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i])) for i in range(4))
+
+
+@dsl_user_op
+def ld_global_cg_u32x4(ptr, *, loc=None, ip=None):
+    """Load 16 bytes from a 16-byte-aligned global address, bypassing L1."""
+    words = llvm.inline_asm(
+        ir.Type.parse('!llvm.struct<(i32,i32,i32,i32)>'),
+        [ptr.toint(loc=loc, ip=ip).ir_value()],
+        'ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4];',
+        '=r,=r,=r,=r,l', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i])) for i in range(4))
+
+
+@dsl_user_op
+def ld_volatile_u32x4(ptr, *, loc=None, ip=None):
+    """Load 16 bytes from a 16-byte-aligned global address with volatile semantics."""
+    words = llvm.inline_asm(
+        ir.Type.parse('!llvm.struct<(i32,i32,i32,i32)>'),
+        [ptr.toint(loc=loc, ip=ip).ir_value()],
+        'ld.volatile.global.v4.b32 {$0, $1, $2, $3}, [$4];',
+        '=r,=r,=r,=r,l', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
     return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i])) for i in range(4))
 
 
@@ -510,3 +781,46 @@ def stmatrix_bf16x4_trans(dst_smem: cute.Pointer, packed0: Uint32,
                packed0.ir_value(loc=loc, ip=ip), packed1.ir_value(loc=loc, ip=ip)],
         'stmatrix.sync.aligned.x2.m8n8.shared.b16.trans [$0], {$1, $2};',
         'r,r,r', has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+@dsl_user_op
+def atom_max_u32_global(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'red.global.max.u32 [$0], $1;', 'l,r',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def st_global_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'st.global.u32 [$0], $1;', 'l,r',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def ld_acquire_sys_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    address = ptr.toint(loc=loc, ip=ip).ir_value()
+    value = llvm.inline_asm(T.i32(), [address],
+                            'ld.acquire.sys.global.u32 $0, [$1];', '=r,l',
+                            has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(value)
+
+
+@dsl_user_op
+def red_release_sys_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'red.release.sys.global.add.u32 [$0], $1;', 'l,r',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def red_release_sys_min_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'red.release.sys.global.min.u32 [$0], $1;', 'l,r',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
+def red_release_sys_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                    'red.release.sys.global.add.u64 [$0], $1;', 'l,l,~{memory}',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
