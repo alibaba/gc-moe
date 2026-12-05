@@ -609,8 +609,7 @@ def main():
             T, args.hidden, args.num_experts, args.num_topk, rank, device,
         )
         x_fp8, x_sf = cast_tokens_to_fp8(x_bf16)
-        # Stage inputs into the symmetric buffer ONCE — the timed window
-        # below contains only the fused MoE kernel call.
+        # Stage each symmetric buffer before timing the decode calls.
         for buffer in buffers:
             buffer.x[:T].copy_(x_fp8)
             buffer.x_sf[:T].copy_(x_sf)

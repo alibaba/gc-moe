@@ -490,8 +490,7 @@ def main(*, shared=False):
         # Flashinfer pre-quantized staging wants (T, H//32) per-K32 E8M0
         # bytes; DeepGEMM packs four K32 exponents per word.
         x_sf_bytes = x_sf.view(torch.uint8).view(T, args.hidden // 32)
-        # Stage inputs ONCE — the timed window below contains only the fused
-        # MoE kernel call.
+        # Stage inputs for each enabled arm before timing its decode call.
         if baseline_layer is not None or cake_layer is not None:
             tensors = MoEEpTensors(
                 hidden_states=x_fp8,

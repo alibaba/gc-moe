@@ -5,7 +5,7 @@
 # Sweep 1..128 tokens per rank by powers of two with CUDA Graph timing.
 # Multi-node runs set GC_MOE_NUM_NODES, GC_MOE_NODE_RANK and GC_MOE_MASTER_ADDR
 # on every node; the positional GPU count is then the world size.
-# Set TMPDIR and GC_MOE_RESULT_DIR within the authorized ASI task directory.
+# Use TMPDIR and GC_MOE_RESULT_DIR to choose the temporary and result directories.
 
 set -euo pipefail
 
@@ -15,8 +15,8 @@ cd "$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 # PyTorch symmetric memory uses Unix-domain sockets (sun_path is
-# limited to 108 bytes). Keep files in the requested task directory while
-# exposing a short /proc path through this live shell's directory descriptor.
+# limited to 108 bytes). Keep temporary files under TMPDIR while exposing a
+# short /proc path through this shell's directory descriptor.
 if [[ -n "${TMPDIR:-}" && ${#TMPDIR} -gt 40 ]]; then
     mkdir -p "$TMPDIR"
     exec {GC_TMP_FD}<"$TMPDIR"
@@ -302,7 +302,7 @@ run_torchrun() {
 }
 
 build_boundary_csv() {
-    # Include the intermediate BLOCK_M boundary as well as the decode buckets.
+    # Sample around the default decode buckets and the 96-token shared tile boundary.
     local centers=("${DECODE_TOKENS_PER_RANK[@]}" 96)
     local -A normal=() selected=()
     local center delta value

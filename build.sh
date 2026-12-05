@@ -3,10 +3,10 @@ original_dir=$(pwd)
 script_dir=$(realpath "$(dirname "$0")")
 cd "$script_dir"
 
-# Remove old dist file, build files, and install
+# Remove previous build artifacts and build a wheel.
 rm -rf build dist
 rm -rf *.egg-info
 python setup.py bdist_wheel
 
-# Open users' original directory
+# Restore the original working directory.
 cd "$original_dir"

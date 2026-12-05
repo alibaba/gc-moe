@@ -1,5 +1,5 @@
 #!/bin/bash
-# SM90 DSV4.1 Flash decode tests; reuse run.sh GPU idle checks.
+# Run SM90 DSV4.1 Flash decode tests or benchmarks with run.sh's GPU idle checks.
 set -euo pipefail
 WORK_PATH=$(cd "$(dirname "$0")" && pwd)
 export GC_MOE_TEST_SCRIPT=${GC_MOE_TEST_SCRIPT:-tests/sm90/test_sm90_gc_moe.py}

@@ -1,5 +1,5 @@
 """
-GLM5.2 accuracy comparison: GC MoE vs Mega MoE and BF16.
+SM100 FP8/FP4 decode accuracy against Mega MoE and an independent BF16 reference.
 
 Compares the fused FP8/FP4 GC MoE kernel against a BF16 reference forward
 pass (ported from ``rtp_moe/src/common/common.py::reference_moe_forward``) and
@@ -9,7 +9,7 @@ Highlights:
   * Cross-rank dispatch/combine happens entirely
     inside ``fp8_fp4_gc_moe`` via PyTorch symmetric memory.
   * Sweeps tokens per rank: 1, 2, 4, ..., 256.
-  * GLM5.2 (H6144/I2048/E256/topk8) and DSV4.1 Flash (H5120/I2304/E384/topk6).
+  * `scripts/run.sh` supplies the GLM5.2 and DSV4.1 Flash model presets.
   * Uses one rank per GPU; NUM_EXPERTS must be divisible by NUM_RANKS.
 
 USAGE:

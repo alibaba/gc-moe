@@ -33,7 +33,7 @@ def measure(step, args, group):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             if graph_events:
-                # A decode inside the graph rendezvous keeps host launch skew out of device timing.
+                # Run a decode before recording the start event to absorb rank launch skew.
                 step()
                 start.record()
             for _ in range(args.iters):

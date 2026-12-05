@@ -92,8 +92,8 @@ class _GreenResources:
         alignment = max(2, whole.sm.smCoscheduledAlignment)
         minimum = max(2, whole.sm.minSmPartitionSize)
         if requested_dispatch_sms is None:
-            # Query one dispatch SM per source peer, up to one eighth of the
-            # device. Let CUDA round the requested partition to its granularity.
+            # Request one dispatch SM per rank, capped at one eighth of the
+            # visible SMs and floored at CUDA's minimum partition size.
             requested_dispatch_sms = min(max(minimum, num_ranks), max(minimum, total // 8))
         if not (minimum <= requested_dispatch_sms < total):
             raise ValueError('invalid dispatch SM request')

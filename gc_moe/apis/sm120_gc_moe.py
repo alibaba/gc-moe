@@ -1,4 +1,4 @@
-"""SM120-only launch contract for the routed GC MoE path."""
+"""Validate SM120 routed decode and optional fused shared-expert inputs."""
 from dataclasses import dataclass
 import math
 import torch

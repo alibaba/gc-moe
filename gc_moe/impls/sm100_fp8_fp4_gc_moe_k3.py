@@ -476,10 +476,12 @@ class GCK3FrontKernel:
             if lane == 0:
                 cute.arch.mbarrier_init(accumulator_full, 1)
             cute.arch.mbarrier_init_fence()
+        # Bring both CTAs to the same point before the two-CTA TMEM allocation.
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         if warp == 2:
             cute.arch.alloc_tmem(2 * rows, tmem, is_two_cta=True)
+        # The other warps can use the allocated TMEM pointer after this join.
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         k_tiles = input_hidden // PROJECTION_K_TILE
@@ -1490,6 +1492,7 @@ class GCK3MoERoleKernel:
                 if cta_rank == 0:
                     cute.arch.mbarrier_init(accum_empty + lane, 2 * PROJECTION_EPILOGUE_WARPS)
             cute.arch.mbarrier_init_fence()
+        # Join both CTAs in this cluster before their collective TMEM allocation.
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         if warp == Uint32(3) and pair < jobs:
@@ -1511,6 +1514,7 @@ class GCK3MoERoleKernel:
                     st_release_sys_u64(dst, ready_epoch)
         if warp < Uint32(4):
             self._retire_workspace(signals, peer_ptrs, rank_idx, tid, block, ready_epoch)
+        # Join the allocation and workspace retirement before the next phase.
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         local_epoch = ready_epoch | (Uint64(1) << 32)

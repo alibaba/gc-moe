@@ -8,7 +8,7 @@
 
 - 硬件为 4 张 NVIDIA H200（SM90），卡间 NVLink，单机 EP4、每卡 1 rank。
 - DSV4.1-Flash 算子形状为 hidden 5120、intermediate 2304、384 个 routed experts、top-k 6。输入与权重由脚本生成。
-- 两组均使用 GC MoE 0.3.1、PyTorch 2.14.0+cu130、CUTLASS DSL 4.8.1、ptxas 13.2.78，GPU driver 590.44.01。此节点的 PyTorch 版本超出当前包声明的版本范围。
+- 两组均使用 GC MoE 0.3.1、PyTorch 2.14.0+cu130、CUTLASS DSL 4.8.1、ptxas 13.2.78，GPU driver 590.44.01。
 - 修改前以 `2cfe272` 调度为基线，两组均应用相同的 CUDA Graph 延迟实例化、`GC_MOE_PTXAS` 和测试脚本适配，以隔离调度变化。
 - 节点提供 DeepGEMM 2.8.1 的量化工具，未提供 SM90 MegaMoE 入口。报告中的计时均来自 GC MoE。
 - 融合路径使用 1 个 shared expert，shared FP8 权重 K 分组为 32。此节点的 DeepGEMM 也缺少独立 shared GEMM 需要的 N32/K32 scale 布局。

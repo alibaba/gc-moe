@@ -158,11 +158,10 @@ The `tests/` and `benchmarks/` directories group suites by backend under
 `sm90/`, `sm100/`, `sm120/`, and `ppu/`. The Blackwell FP8/FP4, NVFP4,
 and Kimi K3 suites are under `sm100/`.
 
-[requirements.txt](../requirements.txt) records the exact versions used for the
-CUDA runtime, build, tests and benchmarks. It also includes `deep-gemm==2.8.2`, which
-is used by the comparison scripts. Use a reference build exposing
-`deep_gemm.fp8_fp4_mega_moe` for SM100 comparisons or
-`deep_gemm.sm90_fp8_fp4_mega_moe` for Hopper comparisons.
+[requirements.txt](../requirements.txt) pins the standard CUDA build, runtime,
+test and benchmark environment, including DeepGEMM 2.8.2. The SM100 FP8/FP4
+comparison requires a DeepGEMM build whose `fp8_fp4_mega_moe` accepts
+`activation_alpha`. Hopper comparisons require `sm90_fp8_fp4_mega_moe`.
 
 The SM100 FP8/FP4 suites below use `deep_gemm.fp8_fp4_mega_moe` as the baseline,
 with separate input buffers and weight transforms for each operator.
@@ -198,11 +197,21 @@ bash scripts/run.sh 8 test --models glm5.2 --test-categories asymmetric
 bash scripts/run_se.sh 8 bench --models glm5.2
 ```
 
-The SM100 K3 tests use the complete Kimi K3 routed and shared-expert output. Use `both` to run accuracy tests
-and benchmarks on eight GPUs.
+The SM100 K3 tests use the complete Kimi K3 routed and shared-expert output.
+Use `--baseline sglang` (the default) or `--baseline vllm` with the
+corresponding environment documented in the [K3 test](../tests/sm100/test_gc_moe_k3.py).
 
 ```bash
 bash scripts/run_k3.sh 8 both
+```
+
+Use the NVFP4 wrappers for the MiniMax M3.1 Flash and GLM-5.2 presets.
+The routed wrapper includes FlashInfer MegaMoE by default. Pass `--mega-only`
+to compare GC MoE with DeepGEMM Mega MoE.
+
+```bash
+bash scripts/run_nvfp4.sh 8 both
+bash scripts/run_nvfp4_se.sh 8 both
 ```
 
 The SM90 wrappers use the DSV4.1-Flash preset. Pass `--gc-only` when the
@@ -239,6 +248,10 @@ bash scripts/run_ppu_se.sh bench --w4a8 --model dsv4.1-flash --warmup 20 --iters
 ```
 
 ### Test and benchmark configuration
+
+The defaults below are for `scripts/run.sh`. The Sail runners use
+`GC_MOE_NUM_PPUS` for the number of PPUs per node (default `8`) and
+`GC_MOE_PYTHON_BIN` for the interpreter (default `python`).
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |

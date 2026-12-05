@@ -82,10 +82,10 @@ the returned BF16 rows.
 ### CUDA requirements
 
 - Linux and an NVIDIA Hopper or Blackwell GPU. The Hopper SM90 path uses
-  `sm_90a` kernels and is validated on H20 and H100. The Blackwell SM100 path
-  supports compute capabilities 10.0 and 10.3, selecting `sm_100f` or
-  `sm_103f`, respectively. The SM120 path uses `sm_120a` kernels and is
-  validated on RTX PRO 5000 (compute capability 12.0).
+  `sm_90a` kernels and has validation results on H20, H100 and H200. The
+  Blackwell SM100 path supports compute capabilities 10.0 and 10.3, selecting
+  `sm_100f` or `sm_103f`, respectively. The SM120 path uses `sm_120a`
+  kernels and is validated on RTX PRO 5000 (compute capability 12.0).
 - A CUDA driver supporting Green Contexts. Multi-GPU execution also requires
   peer-accessible GPUs and PyTorch symmetric memory, with one process per GPU.
   On SM120, `GC_MOE_SM120_TRANSPORT=nccl` lifts the peer-access requirement:
@@ -170,7 +170,8 @@ SM120 (compute capability 12.0) has separate interfaces.
 | `get_symm_buffer_for_gc_moe_sm120` | Allocate and rendezvous the SM120 workspace. |
 | `transform_weights_for_gc_moe_sm120` | Convert quantized routed or shared weights for SM120. |
 
-Sail ZW-M890P exports its PPU interfaces from `gc_moe`.
+The Sail ZW-M890P interfaces are available from `gc_moe.ppu_gc` and
+re-exported by `gc_moe`.
 
 | Interface | Purpose |
 | --- | --- |
@@ -291,10 +292,10 @@ gc_moe.fp8_fp4_gc_moe(
 | `GC_MOE_USE_LOCAL_VERSION` | `1` | Include a local revision in the wheel version; use `0` for the public version. |
 | `GC_MOE_WHEEL_CUDA_VERSION` | Unset | Append a user-provided CUDA label to the local wheel version. |
 | `GC_MOE_PTXAS` | `/usr/local/cuda/bin/ptxas` | Select the assembler used by the JIT. |
-| `GC_MOE_DISPATCH_SMS` | `8` for ≤8 ranks; otherwise `16` | Override the SM100 dispatch SM request for the operator's communication group; the driver determines the aligned dispatch/compute partition. |
+| `GC_MOE_DISPATCH_SMS` | FP8/FP4 and K3 request `8` for ≤8 ranks and `16` otherwise. NVFP4 derives the request from the rank count and visible SMs. | Override the SM100 dispatch SM request. The driver determines the aligned dispatch/compute partition. |
 | `GC_MOE_PRIMARY_CTX` | `0` | Run the role kernels in the primary context instead of Green contexts; the SM split then fixes grid sizes only. |
 | `GC_MOE_BALANCED_WORKQUEUES` | `1` | Request balanced Green workqueues when supported by the driver. |
-| `GC_MOE_NVLINK_BARRIER_TIMEOUT_SECS` | `3600` | Set the positive cross-rank barrier timeout in seconds. |
+| `GC_MOE_NVLINK_BARRIER_TIMEOUT_SECS` | `3600` | Set a positive timeout for SM100 receive counts and K3 peer readiness, in seconds at a nominal 2 GHz SM clock. |
 | `GC_MOE_SM120_TRANSPORT` | `p2p` | SM120 transport. `p2p` uses PyTorch symmetric memory; `nccl` registers the workspace as an NCCL window, keeps P2P for the peers NCCL maps and reaches the others over GIN (NIC). |
 | `GC_MOE_SM120_GIN_PEERS` | `auto` | With `GC_MOE_SM120_TRANSPORT=nccl`: `auto` uses GIN only for peers without a load/store path, `all` uses GIN for every peer, `none` fails if any peer needs GIN. |
 
@@ -321,7 +322,7 @@ If you use GC MoE in your research, please cite:
 
 ```bibtex
 @misc{gcmoe2026,
-  title = {GC MoE: FP8/FP4 and NVFP4 Mixture-of-Experts Inference with CUDA Green Contexts},
+  title = {{GC MoE}: Low-Precision Mixture-of-Experts Decode for {NVIDIA GPUs} and {Sail PPUs}},
   author = {{Alibaba Group}},
   year = {2026},
   publisher = {GitHub},

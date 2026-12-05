@@ -43,7 +43,7 @@ def sync_dispatch_threads(participants: cutlass.Constexpr = 0) -> None:
 @cute.jit
 def wait_sys_u64_eq(ptr: cute.Pointer, target: Uint64,
                     rank_idx: Uint32, peer: Uint32) -> None:
-    """Reference 60-second per-peer combine readiness wait."""
+    """Wait for a peer's combine epoch with a 60-second budget at 2 GHz."""
     start_clock = read_clock64()
     observed = ld_acquire_sys_u64(ptr)
     while observed != target:

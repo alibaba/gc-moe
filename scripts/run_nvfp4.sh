@@ -1,11 +1,11 @@
 #!/bin/bash
 # NVFP4 routed decode accuracy and latency for MiniMax M3.1 Flash and GLM-5.2.
 # Usage: bash scripts/run_nvfp4.sh [GC_MOE_NUM_GPUS] [both|test|bench] [Python overrides...]
-# Compare Mega MoE and GC MoE operators.
+# Compare GC MoE with DeepGEMM Mega MoE and optionally FlashInfer MegaMoE.
 # Sweep 1..256 tokens per rank by powers of two with CUDA Graph timing.
 # Multi-node runs set GC_MOE_NUM_NODES, GC_MOE_NODE_RANK and GC_MOE_MASTER_ADDR
 # on every node; the positional GPU count is then the world size.
-# Set TMPDIR and GC_MOE_RESULT_DIR within the authorized ASI task directory.
+# Use TMPDIR and GC_MOE_RESULT_DIR to choose the temporary and result directories.
 
 set -euo pipefail
 
@@ -15,8 +15,8 @@ cd "$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT${GC_MOE_DEEPGEMM_ROOT:+:$GC_MOE_DEEPGEMM_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 
 # PyTorch symmetric memory uses Unix-domain sockets (sun_path is
-# limited to 108 bytes). Keep files in the requested task directory while
-# exposing a short /proc path through this live shell's directory descriptor.
+# limited to 108 bytes). Keep temporary files under TMPDIR while exposing a
+# short /proc path through this shell's directory descriptor.
 if [[ -n "${TMPDIR:-}" && ${#TMPDIR} -gt 40 ]]; then
     mkdir -p "$TMPDIR"
     exec {GC_TMP_FD}<"$TMPDIR"

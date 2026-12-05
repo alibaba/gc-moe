@@ -32,7 +32,7 @@ class ValidatedCall:
 
 def _activation_scalars(activation_clamp: Optional[float],
                         activation_alpha: Optional[float]) -> tuple[float, float]:
-    """Mirror pybind optional<float> conversion before the C++ host checks."""
+    """Round activation parameters to float32 before validating them."""
     clamp = c_float(inf if activation_clamp is None else float(activation_clamp)).value
     alpha = c_float(1.0 if activation_alpha is None else float(activation_alpha)).value
     if not (clamp >= 0 and alpha > 0):
