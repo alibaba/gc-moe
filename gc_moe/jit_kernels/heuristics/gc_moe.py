@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache
-from math import ceil, sqrt
+from math import ceil, gcd, sqrt
 from struct import pack, unpack
 
 from ...layout.gc_moe import (
@@ -63,7 +64,79 @@ def get_block_m_for_gc_moe(num_ranks: int, num_experts: int,
             if _f32(rows + candidate) <= legacy_rows:
                 block_m = candidate
                 break
+    # Measured per-GPU override, '<max expected tokens per slot>:<block M>,...' ascending; e.g. EP64 L20B
+    # (EPLB512 sweep, 128-1024 tokens per rank): GC_MOE_BLOCK_M_TABLE=400:96,100000:192
+    table = os.environ.get('GC_MOE_BLOCK_M_TABLE')
+    if table:
+        for item in table.split(','):
+            limit, candidate = item.split(':')
+            if expected <= float(limit):
+                return int(candidate)
     return block_m
+
+
+SHARED_BLOCK_M_CANDIDATES = (16, 32, 64, 96, 128, 192, 240)
+
+
+def get_shared_block_m_for_gc_moe(
+    num_ranks: int,
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_tokens: int,
+    num_topk: int,
+    hidden: int = 0,
+    intermediate: int = 0,
+    num_shared_experts: int = 1,
+    *,
+    block_m: int = 0,
+    shared_block_m: int = 0,
+    shared_single_wave: bool | None = None,
+    compute_sms: int = 0,
+    mma_type: str = 'fp8xfp4',
+) -> int:
+    """Select the Shared-Expert M tile, optionally widening it so W1/W2 each fit in one compute wave."""
+    routed_bm = block_m or get_block_m_for_gc_moe(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_tokens, num_topk, mma_type=mma_type)
+    if num_shared_experts <= 0:
+        return routed_bm
+    env_sbm = os.environ.get('GC_MOE_SHARED_BLOCK_M', '').strip()
+    if shared_block_m == 0 and env_sbm and env_sbm.lower() not in ('auto', 'single_wave'):
+        shared_block_m = int(env_sbm)
+    if shared_block_m:
+        if shared_block_m not in SHARED_BLOCK_M_CANDIDATES:
+            raise ValueError(f'shared_block_m must be one of {SHARED_BLOCK_M_CANDIDATES}')
+        return shared_block_m
+    if shared_single_wave is None:
+        shared_single_wave = (
+            env_sbm.lower() == 'single_wave' or
+            os.environ.get('GC_MOE_SHARED_SINGLE_WAVE', '0') == '1'
+        )
+    if not shared_single_wave or num_tokens <= routed_bm or hidden <= 0 or intermediate <= 0:
+        return routed_bm
+    if compute_sms <= 0:
+        from ...runtime.gc_moe import get_context
+        compute_sms = get_context(num_ranks=num_ranks).compute_sms
+    compute_clusters = max(1, compute_sms // 2)
+    max_n_clusters = max((2 * intermediate * num_shared_experts) // 256, hidden // 256)
+    single_wave_tiles = (16, 32, 64, 96, 128, 192)
+    local_e = max(1, num_experts // max(1, num_ranks))
+    base_stages = get_role_config(
+        2, routed_bm, num_experts, hidden, local_experts=local_e).num_stages
+    min_stages = min(10, base_stages)
+    chosen = routed_bm
+    for cand in single_wave_tiles:
+        if cand < routed_bm:
+            continue
+        if cand > routed_bm:
+            cand_stages = get_role_config(
+                2, routed_bm, num_experts, hidden, local_experts=local_e,
+                shared_block_m=cand).num_stages
+            if cand_stages < min_stages:
+                break
+        chosen = cand
+        if ceil_div(num_tokens, cand) * max_n_clusters <= compute_clusters or cand >= num_tokens:
+            return cand
+    return chosen
 
 
 def num_l1_warmup_waves(total_m_blocks: int, num_clusters: int,
@@ -98,7 +171,8 @@ def get_ring_tokens(num_ranks: int, num_experts: int, capacity: int, topk: int,
     for bm in CANDIDATE_BLOCK_M:
         pool_blocks = ceil_div(max_routed, bm) + local_experts
         largest = max(largest, num_max_live_pool_blocks(pool_blocks, num_sms, hidden, intermediate) * bm)
-    ring_tokens = align(largest, 1920)
+    ring_pad = int(os.environ.get('GC_MOE_RING_PAD', '0'))
+    ring_tokens = align(largest + ring_pad, 1920)
     sf_tokens = max((ring_tokens // bm) * align(bm, 128) for bm in CANDIDATE_BLOCK_M)
     return ring_tokens, sf_tokens
 
@@ -124,29 +198,46 @@ class RoleConfig:
     swizzle_output: int
     routing_warps: int
     pull_bytes: int
+    pull_stages: int
     shared_layout: SharedStorageLayout
+
+
+def _store_sizes(bm: int) -> tuple[int, int]:
+    s1 = 8 if bm <= 16 else 16 if bm <= 96 else 32 if bm <= 192 else 24
+    s2 = 8 if bm == 240 else s1
+    return s1, s2
 
 
 @lru_cache(maxsize=256)
 def get_role_config(role: int, block_m: int, num_experts: int,
-                    hidden: int, *, local_experts: int) -> RoleConfig:
+                    hidden: int, *, local_experts: int,
+                    self_route: bool = False,
+                    shared_block_m: int | None = None) -> RoleConfig:
     if role not in (1, 2, 3) or block_m not in CANDIDATE_BLOCK_M or block_m % 16:
         raise ValueError('invalid GC role/block M')
+    sbm = block_m if shared_block_m is None else shared_block_m
+    if sbm not in CANDIDATE_BLOCK_M or sbm % 16:
+        raise ValueError('invalid GC shared block M')
+    storage_bm = max(block_m, sbm) if role == 2 else block_m
     pull_bytes = hidden
     while pull_bytes > 8192:
         if pull_bytes % 2:
             raise ValueError('raw-address pull must divide hidden bytes')
         pull_bytes //= 2
-    store1 = 8 if block_m <= 16 else 16 if block_m <= 96 else 32 if block_m <= 192 else 24
-    store2 = 8 if block_m == 240 else store1
-    # Large local expert tables need 96 registers per dispatch thread.
-    # Keep that path within the per-SM register budget.
-    routing_warps = (24 if local_experts <= 64 else 12) if block_m >= 96 else 8
+    if role == 2 and sbm != block_m:
+        r_s1, r_s2 = _store_sizes(block_m)
+        sh_s1, sh_s2 = _store_sizes(sbm)
+        store1, store2 = gcd(r_s1, sh_s1), gcd(r_s2, sh_s2)
+    else:
+        store1, store2 = _store_sizes(storage_bm)
+    default_warps = ((24 if local_experts <= 64 else 12) if self_route else
+                     ((24 if local_experts <= 64 else 12) if block_m >= 96 else 8))
+    routing_warps = int(os.environ.get('GC_MOE_ROUTING_WARPS', default_warps))
     dispatch_threads = routing_warps * 32 if role == 1 else 128
     dispatch_warps = dispatch_threads // 32
     smem_cd = align(max(2 * store1 * 64 * 2, 2 * store2 * 128 * 2), 1024)
     smem_amax = store1 * 8 * 4
-    stage = block_m // 2 * 128 + 128 * 128 + align(block_m, 128) * 4 + 128 * 4 + 16
+    stage = storage_bm // 2 * 128 + 128 * 128 + align(storage_bm, 128) * 4 + 128 * 4 + 16
     # get_gc_moe_config budgets dispatch/finalize SMEM with the base four
     # dispatch warps. Its JIT separately widens role1 and fixes its stages=2.
     budget_dispatch = (1024 if role == 2 else
@@ -158,31 +249,59 @@ def get_role_config(role: int, block_m: int, num_experts: int,
         raise ValueError('insufficient shared memory for two TMA stages')
     dynamic_smem = budget_fixed + budget_stages * stage
     stages = 2 if role == 1 else budget_stages
-    # Actual SharedStorage uses the widened role1 pull region. Keep its byte
-    # count distinct from the launch allocation retained by the reference.
-    actual_dispatch = (1024 if role == 2 else align(num_experts * 4, 1024) +
-                       align(dispatch_warps * pull_bytes, 1024))
-    actual_barriers = (dispatch_warps + 4 + COMBINE_WARPS + 4) * 8
-    fixed = actual_dispatch + smem_cd + smem_amax + actual_barriers + 2 * 32 + 4
+    # Role1 double-buffers its pull staging (only pays off with whole-token
+    # chunks); GC_MOE_PULL_STAGES=1 forces the single-buffered serial pull loop.
+    pull_stages = 2 if role == 1 and pull_bytes == hidden else 1
+    if __import__('os').environ.get('GC_MOE_PULL_STAGES', '2') != '2':
+        pull_stages = 1
+
+    def role_fixed(ps: int) -> int:
+        # Actual SharedStorage uses the widened role1 pull region. Keep its byte
+        # count distinct from the launch allocation retained by the reference.
+        actual_dispatch = (1024 if role == 2 else align(num_experts * 4, 1024) +
+                           align(dispatch_warps * ps * pull_bytes, 1024))
+        actual_barriers = (dispatch_warps * ps + 4 + COMBINE_WARPS + 4) * 8
+        return actual_dispatch + smem_cd + smem_amax + actual_barriers + 2 * 32 + 4
+
+    def role_layout(ps: int):
+        return get_role_shared_layout(
+            role, storage_bm, num_experts, pull_bytes, stages,
+            store_m_l1=store1, store_m_l2=store2, dispatch_warps=dispatch_warps,
+            block_n=BLOCK_N, block_k=BLOCK_K, sf_block_m=align(storage_bm, 128),
+            pull_stages=ps)
+
+    fixed = role_fixed(pull_stages)
     if role != 1 and fixed + stages * stage > dynamic_smem:
         raise ValueError('role shared-storage footprint exceeds launch allocation')
     threads = (dispatch_threads if role == 1 else
                FINALIZE_THREADS if role == 3 else 384)
-    shared_layout = get_role_shared_layout(
-        role, block_m, num_experts, pull_bytes, stages,
-        store_m_l1=store1, store_m_l2=store2, dispatch_warps=dispatch_warps,
-        block_n=BLOCK_N, block_k=BLOCK_K, sf_block_m=align(block_m, 128))
+    shared_layout = role_layout(pull_stages)
     if role == 1:
-        # The dispatch layout has no MMA planes; use its actual footprint.
-        dynamic_smem = shared_layout.field_end
+        # The dispatch layout has no MMA planes; use its actual footprint (single-buffer the pull if
+        # the double-buffered region does not fit).
+        # ECO's role1 also allocates its per-logical-expert canonical-copy table after the layout
+        # (at most num_experts u32 entries, 16-byte aligned). Self-route additionally allocates
+        # its 64 u64 scan/meta barriers in the same tail; reserve both so the barriers cannot
+        # run past the dynamic shared-memory allocation when ECO and self-route combine.
+        num_ranks_est = max(1, num_experts // max(local_experts, 1))
+        disp_sms_est = int(os.environ.get('GC_MOE_DISPATCH_SMS', 8 if num_ranks_est <= 8 else 16))
+        sr_waves = max(1, (num_ranks_est + disp_sms_est - 1) // disp_sms_est)
+        eco_table = (1 + sr_waves) * align(num_experts * 4, 16) + 16 + 64 * 8 + 512
+        if shared_layout.field_end + eco_table > SMEM_CAPACITY and pull_stages == 2:
+            pull_stages = 1
+            fixed = role_fixed(1)
+            shared_layout = role_layout(1)
+        dynamic_smem = shared_layout.field_end + eco_table
         if dynamic_smem > SMEM_CAPACITY:
             raise ValueError('role1 pull region exceeds shared memory')
     if shared_layout.field_end > dynamic_smem:
         raise ValueError('role shared storage exceeds its launch allocation')
-    return RoleConfig(role, block_m, BLOCK_N, BLOCK_K, store1, store2,
+    return RoleConfig(role, storage_bm, BLOCK_N, BLOCK_K, store1, store2,
                       dispatch_threads, threads, stages, dynamic_smem,
-                      stage, fixed, block_m // 2, align(block_m, 128),
-                      128, 128, 64, routing_warps, pull_bytes, shared_layout)
+                      stage, fixed, storage_bm // 2, align(storage_bm, 128),
+                      int(os.environ.get('GC_MOE_SWZ_ACTS', '128')),
+                      128, 64, routing_warps, pull_bytes, pull_stages,
+                      shared_layout)
 
 
 def get_combine_geometry(hidden: int, slots: int, reusable_bytes: int,

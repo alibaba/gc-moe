@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from ctypes import c_float
 from dataclasses import dataclass
 from math import inf
@@ -9,7 +10,10 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from ..jit_kernels.heuristics.gc_moe import get_block_m_for_gc_moe
+from ..jit_kernels.heuristics.gc_moe import (
+    get_block_m_for_gc_moe,
+    get_shared_block_m_for_gc_moe,
+)
 from ..layout.gc_moe import GCBufferLayout
 
 if TYPE_CHECKING:
@@ -20,6 +24,7 @@ if TYPE_CHECKING:
 class ValidatedCall:
     tokens: int
     block_m: int
+    shared_block_m: int
     hidden: int
     intermediate: int
     local_experts: int
@@ -38,6 +43,7 @@ def _activation_scalars(activation_clamp: Optional[float],
     if not (clamp >= 0 and alpha > 0):
         raise ValueError('activation clamp must be nonnegative and alpha positive')
     return clamp, alpha
+
 
 
 def _check_weight(w: torch.Tensor, expected: tuple[int, ...], dtype: torch.dtype,
@@ -74,7 +80,10 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
                   recipe: tuple[int, int, int], activation: str,
                   activation_clamp: Optional[float], fast_math: bool,
                   shared_recipe: Optional[tuple[int, int, int]],
-                  activation_alpha: Optional[float]) -> ValidatedCall:
+                  activation_alpha: Optional[float],
+                  block_m: int = 0,
+                  shared_block_m: int = 0,
+                  shared_single_wave: Optional[bool] = None) -> ValidatedCall:
     weights = (l1_weights, l2_weights, *(weight for weight in
                (shared_l1_weights, shared_l2_weights) if weight is not None))
     if any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or
@@ -123,9 +132,19 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
         if stats.dtype != torch.int32 or stats.numel() != local_e or \
                 not stats.is_cuda or not stats.is_contiguous():
             raise ValueError('stats must be contiguous CUDA int32 [local_experts]')
-    bm = get_block_m_for_gc_moe(ranks, sym_buffer.num_experts,
-                                sym_buffer.num_max_tokens_per_rank, tokens,
-                                sym_buffer.num_topk)
+    bm = block_m or int(os.environ.get('GC_MOE_BLOCK_M', '0') or 0)
+    if bm:
+        if bm not in (16, 32, 64, 96, 128, 192, 240):
+            raise ValueError('block_m must be one of 16, 32, 64, 96, 128, 192, 240')
+    else:
+        bm = get_block_m_for_gc_moe(ranks, sym_buffer.num_experts,
+                                    sym_buffer.num_max_tokens_per_rank, tokens,
+                                    sym_buffer.num_topk)
+    sbm = get_shared_block_m_for_gc_moe(
+        ranks, sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank,
+        tokens, sym_buffer.num_topk, h, i, shared_experts,
+        block_m=bm, shared_block_m=shared_block_m,
+        shared_single_wave=shared_single_wave)
     call_layout = GCBufferLayout(
         ranks, sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank,
         sym_buffer.num_topk, h, i,
@@ -133,7 +152,7 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
         shared_experts)
     if call_layout.nbytes > sym_buffer.buffer.nbytes:
         raise ValueError("symmetric buffer is too small for call's shared experts")
-    return ValidatedCall(tokens, bm, h, i, local_e, shared_experts,
+    return ValidatedCall(tokens, bm, sbm, h, i, local_e, shared_experts,
                          shared_recipe[2], clamp, alpha, bool(fast_math))
 
 
@@ -148,14 +167,27 @@ def fp8_fp4_gc_moe(y: torch.Tensor,
                     activation: str = 'swiglu', activation_clamp: Optional[float] = None,
                     fast_math: bool = True,
                     shared_recipe: Optional[tuple[int, int, int]] = None,
-                    activation_alpha: Optional[float] = None) -> None:
+                    activation_alpha: Optional[float] = None,
+                    eco_meta: Optional[torch.Tensor] = None,
+                    eco_state: Optional[torch.Tensor] = None,
+                    eco_logical_experts: int = 0,
+                    eplb_meta: Optional[torch.Tensor] = None,
+                    eplb_logical_experts: int = 0,
+                    block_m: int = 0,
+                    shared_block_m: int = 0,
+                    shared_single_wave: Optional[bool] = None) -> None:
+    """Launch GC-MoE in plain, fused-EPLB (`eplb_meta`), or online ECO (`eco_meta`) mode."""
     config = validate_call(y, l1_weights, l2_weights, sym_buffer,
                            shared_l1_weights, shared_l2_weights,
                            cumulative_local_expert_recv_stats, recipe, activation,
                            activation_clamp, fast_math, shared_recipe,
-                           activation_alpha)
+                           activation_alpha, block_m=block_m,
+                           shared_block_m=shared_block_m,
+                           shared_single_wave=shared_single_wave)
     call_buffer = sym_buffer._for_call(config.shared_experts)
     from ..jit_kernels.impls.sm100_fp8_fp4_gc_moe import launch_gc_moe
     launch_gc_moe(config, y, l1_weights, l2_weights, call_buffer,
                   shared_l1_weights, shared_l2_weights,
-                  cumulative_local_expert_recv_stats)
+                  cumulative_local_expert_recv_stats,
+                  eco_meta=eco_meta, eco_state=eco_state, eco_logical_experts=eco_logical_experts,
+                  eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts)

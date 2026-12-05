@@ -9,7 +9,11 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from ..jit_kernels.heuristics.gc_moe import get_block_m_for_gc_moe, get_ring_tokens
+from ..jit_kernels.heuristics.gc_moe import (
+    get_block_m_for_gc_moe,
+    get_ring_tokens,
+    get_shared_block_m_for_gc_moe,
+)
 from ..layout.gc_moe import GCBufferLayout, TOKEN_ALIGNMENT, align
 
 
@@ -28,14 +32,14 @@ class GCSymmBuffer:
     graphs before destroying an allocation used by them.
     """
 
-    _views = ('x', 'x_sf', 'topk_idx', 'topk_weights', 'shared_l1_acts',
+    _views = ('x', 'x_sf', 'topk_idx', 'topk16', 'topk_weights', 'shared_l1_acts',
               'shared_l1_acts_sf', 'shared_l2_acts', 'shared_l2_acts_sf',
               'l1_acts', 'l1_acts_sf', 'l2_acts', 'l2_acts_sf')
 
     def __init__(self, group: dist.ProcessGroup, num_experts: int,
                  num_max_tokens_per_rank: int, num_topk: int, hidden: int,
                  intermediate_hidden: int, num_shared_experts: int = 0,
-                 mma_type: str = 'fp8xfp4', activation: str = 'swiglu', base=None):
+                 mma_type: str = 'fp8xfp4', activation: str = 'swiglu', base=None, eco: bool = False):
         if mma_type != 'fp8xfp4' or activation != 'swiglu':
             raise ValueError('GC MoE requires fp8xfp4/swiglu')
         if base is not None and not isinstance(base, GCSymmBuffer):
@@ -55,12 +59,21 @@ class GCSymmBuffer:
         self.layout = GCBufferLayout(group.size(), num_experts,
                                      self.num_max_tokens_per_rank, num_topk,
                                      hidden, intermediate_hidden, ring_tokens,
-                                     sf_ring_tokens, num_shared_experts)
+                                     sf_ring_tokens, num_shared_experts, eco=eco)
         if base is None:
-            allocator = torch if group.size() == 1 else symm_mem
+            # Attribution probe only: plain (non-symmetric) allocation with every
+            # peer mapped to this rank's own buffer. Valid when the call does no
+            # peer access (no pull, no routed dispatch) — isolates the symmetric
+            # allocation's local access path from the multi-rank configuration.
+            plain_alloc = (group.size() == 1 or
+                           __import__('os').environ.get('GC_MOE_PLAIN_ALLOC', '0') == '1')
+            allocator = torch if plain_alloc else symm_mem
             self.buffer = allocator.empty(self.layout.nbytes, dtype=torch.int8, device='cuda')
-            self.handle = (types.SimpleNamespace(buffer_ptrs=[self.buffer.data_ptr()])
-                           if group.size() == 1 else symm_mem.rendezvous(self.buffer, group=group))
+            if plain_alloc:
+                self.handle = types.SimpleNamespace(
+                    buffer_ptrs=[self.buffer.data_ptr()] * group.size())
+            else:
+                self.handle = symm_mem.rendezvous(self.buffer, group=group)
             peer_addresses = tuple(int(ptr) for ptr in self.handle.buffer_ptrs)
             if (len(peer_addresses) != group.size() or
                     any(ptr <= 0 or ptr % 16 for ptr in peer_addresses) or
@@ -158,9 +171,11 @@ def get_symm_buffer_for_gc_moe(group: dist.ProcessGroup, num_experts: int,
                                  num_max_tokens_per_rank: int, num_topk: int,
                                  hidden: int, intermediate_hidden: int,
                                  num_shared_experts: int = 0,
-                                 mma_type: str = 'fp8xfp4', activation: str = 'swiglu') -> GCSymmBuffer:
+                                 mma_type: str = 'fp8xfp4', activation: str = 'swiglu',
+                                 eco: bool = False) -> GCSymmBuffer:
+    """`eco`: also reserve the ECO online-split region (after every original field) for `eco_meta` calls"""
     return GCSymmBuffer(group, num_experts, num_max_tokens_per_rank, num_topk,
-                        hidden, intermediate_hidden, num_shared_experts, mma_type, activation)
+                        hidden, intermediate_hidden, num_shared_experts, mma_type, activation, eco=eco)
 
 
 def _gc_interleave_rows(t: torch.Tensor) -> torch.Tensor:
@@ -234,10 +249,22 @@ def fp8_fp4_gc_moe(y: torch.Tensor,
                     activation: str = 'swiglu', activation_clamp: Optional[float] = None,
                     fast_math: bool = True,
                     shared_recipe: Optional[Tuple[int, int, int]] = None,
-                    activation_alpha: Optional[float] = None) -> None:
+                    activation_alpha: Optional[float] = None,
+                    eco_meta: Optional[torch.Tensor] = None,
+                    eco_state: Optional[torch.Tensor] = None,
+                    eco_logical_experts: int = 0,
+                    eplb_meta: Optional[torch.Tensor] = None,
+                    eplb_logical_experts: int = 0,
+                    block_m: int = 0,
+                    shared_block_m: int = 0,
+                    shared_single_wave: Optional[bool] = None) -> None:
     if hasattr(sym_buffer, 'num_shared_experts'):
         assert (sym_buffer.num_shared_experts > 0) == (shared_l1_weights is not None)
     from ..apis.gc_moe import fp8_fp4_gc_moe as launch
     launch(y, l1_weights, l2_weights, sym_buffer, shared_l1_weights,
            shared_l2_weights, cumulative_local_expert_recv_stats, recipe,
-           activation, activation_clamp, fast_math, shared_recipe, activation_alpha)
+           activation, activation_clamp, fast_math, shared_recipe, activation_alpha,
+           eco_meta=eco_meta, eco_state=eco_state, eco_logical_experts=eco_logical_experts,
+           eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts,
+           block_m=block_m, shared_block_m=shared_block_m,
+           shared_single_wave=shared_single_wave)

@@ -10,6 +10,7 @@ _BACKENDS = {
         'GCSymmBuffer',
         'fp8_fp4_gc_moe',
         'get_block_m_for_gc_moe',
+        'get_shared_block_m_for_gc_moe',
         'get_symm_buffer_for_gc_moe',
         'transform_weights_for_gc_moe',
     ),
