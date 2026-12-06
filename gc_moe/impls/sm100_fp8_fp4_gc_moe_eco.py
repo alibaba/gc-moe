@@ -55,7 +55,7 @@ from ..layout.gc_moe_eco import (
     eco_stream_tag_offset,
     get_fused_eco_plan_smem_limit,
 )
-from ..layout.sym_buffer import mapped_peer_base
+from ..layout.sym_buffer import mapped_peer_base, peer_token_count
 from ..mma.sm100 import (
     MixedMmaTile,
     blockscaled_instr_desc_hi,
@@ -332,6 +332,7 @@ class GCMoERoleKernel:
                  shared_block_m: int | None = None,
                  cta_base: int = 0,
                  skip_initial_griddep_wait: bool = False,
+                 scan_tokens: int | None = None,
                  eco_plan_config=None):
         shared_block_m = block_m if shared_block_m is None else shared_block_m
         storage_block_m = max(block_m, shared_block_m) if role == 2 else block_m
@@ -382,7 +383,9 @@ class GCMoERoleKernel:
         # Copy masks occupy one word per expert for `R <= 32` and two (`lo | hi`) words for `R > 32`.
         self.eco_canon_pk16_words = self.eco_copymask_words + (
             eco_logical_experts if num_ranks <= 32 else 2 * eco_logical_experts)
-        self.eco_unit_words = (self.eco_canon_pk16_words + eco_logical_experts // 2 + 3) // 4 * 4
+        self.has_rank_tokens = scan_tokens is not None
+        self.eco_unit_words = align(self.eco_canon_pk16_words + eco_logical_experts // 2, 4)
+        scan_tokens = num_tokens if scan_tokens is None else scan_tokens
         # One tagged word per logical expert, with rows aligned to four words.
         self.eco_count_row_words = eco_count_row_words(eco_logical_experts) if self.eco else 4
         self.dispatch_sms = dispatch_sms
@@ -531,7 +534,7 @@ class GCMoERoleKernel:
         self.scan_nogs = True
         self.shared_dynamic = False
         self.self_route_waves = (num_ranks + self.dispatch_sms - 1) // self.dispatch_sms
-        _self_route_bytes = self.self_route_waves * align(num_tokens * topk * 8, 16)
+        _self_route_bytes = self.self_route_waves * align(scan_tokens * topk * 8, 16)
         _sr_want = (True if self.eco else
                     (self_route if self_route is not None else
                      (__import__('os').environ.get('GC_MOE_SELF_ROUTE', '0') == '1')))
@@ -548,7 +551,7 @@ class GCMoERoleKernel:
         # `ECO_OWNER_GATE` behind fixed GEMMs and avoid paying a second scan pass before fixed pulls start.
         self.eco_local_rep_idx = bool(
             self.eco_fused_plan and self.eco_fast_scan and
-            self.num_tokens * self.topk <= 128 and
+            scan_tokens * topk <= 128 and
             self.local_experts <= 12)
         if self.eco_local_rep_idx:
             self.eco_owner_gate = False
@@ -574,24 +577,24 @@ class GCMoERoleKernel:
         if self.scan_split > 1 and self.self_route_waves * self.scan_split > self.dispatch_warps:
             self.scan_split = 1
         while self.scan_split > 1 and (
-                (self.num_tokens * self.topk) % self.scan_split != 0 or
-                (self.num_tokens * self.topk // self.scan_split) % 32 != 0 or
-                ((self.num_tokens * self.topk // self.scan_split) * self.scan_elem_bytes) % 16 != 0):
+                (scan_tokens * topk) % self.scan_split != 0 or
+                (scan_tokens * topk // self.scan_split) % 32 != 0 or
+                ((scan_tokens * topk // self.scan_split) * self.scan_elem_bytes) % 16 != 0):
             self.scan_split -= 1
         self.pull_meta = layout.pull_meta if self.self_route and self.use_pull_pipeline else 0
         self.pull_meta_w_words = layout.views['pull_meta_w'].offset // 4 if self.pull_meta else 0
         self.pull_meta_sf_words = layout.views['pull_meta_sf'].offset // 4 if self.pull_meta >= 2 else 0
-        self.meta_w_bytes = num_tokens * topk * 4
-        self.meta_sf_bytes = num_tokens * (hidden // 128) * 4 if self.pull_meta >= 2 else 0
+        self.meta_w_bytes = scan_tokens * topk * 4
+        self.meta_sf_bytes = scan_tokens * (hidden // 128) * 4 if self.pull_meta >= 2 else 0
         if not self.meta_w_bytes or self.meta_w_bytes % 16 or self.meta_sf_bytes % 16:
             self.pull_meta = 0
-        self.meta_w_rank_words = num_tokens * topk
-        self.meta_sf_rank_words = num_tokens * (hidden // 32)
+        self.meta_w_rank_words = scan_tokens * topk
+        self.meta_sf_rank_words = self.meta_sf_bytes // 4
         self.meta_bytes = self.meta_w_bytes + self.meta_sf_bytes
         self.meta_stage_words = self.meta_bytes // 4
         if self.scan_split > 1:
             _scan_slots = self.self_route_waves * self.scan_split
-            _need_words = _scan_slots * align(num_tokens * topk * 8, 16) // 4 + \
+            _need_words = _scan_slots * align(scan_tokens * topk * 8, 16) // 4 + \
                 self.self_route_waves * self.meta_stage_words
             if (_scan_slots > 16 or
                     _need_words > self.dispatch_warps * self.pull_stages *
@@ -599,7 +602,7 @@ class GCMoERoleKernel:
                 self.scan_split = 1
         if self.pull_meta:
             _meta_smem = self.self_route_waves * self.scan_split * \
-                (align(num_tokens * topk * 8, 16) // 4) + \
+                (align(scan_tokens * topk * 8, 16) // 4) + \
                 self.self_route_waves * self.meta_stage_words
             if _meta_smem > self.dispatch_warps * self.pull_stages * (self.pull_bytes // 4):
                 self.pull_meta = 0
@@ -607,15 +610,15 @@ class GCMoERoleKernel:
         # while Warps 16..23 concurrently scan CTA 15's peer ranks into the upper pull buffer (`>= 72 KB`,
         # completely disjoint from `EcoPlanSmem` `[0..68 KB)`).
         _ws_plan_off_bytes = 73728
-        scan_routes = num_tokens * topk // self.scan_split
+        scan_routes = scan_tokens * topk // self.scan_split
         self.scan_chunk_routes = scan_routes
         self.scan_chunk_warps = (scan_routes + 31) // 32
         self.scan_chunk_bytes = align(scan_routes * self.scan_elem_bytes, 16)
-        self.scan_buffer_words = align(num_tokens * topk * self.scan_elem_bytes, 16) // 4
+        self.scan_buffer_words = align(scan_tokens * topk * self.scan_elem_bytes, 16) // 4
         _ws_scan_need_bytes = self.self_route_waves * self.scan_split * self.scan_buffer_words * 4
         self.eco_ws_plan = bool(
             self.eco_local_rep_idx and self.eco_cta15_pull and self.pull_meta == 0 and
-            self.num_tokens * self.topk <= 256 and
+            scan_tokens * topk <= 256 and
             self.dispatch_warps >= self.eco_plan_warps + 6 and
             self.eco_plan_warps * self.pull_stages * self.pull_bytes >= _ws_plan_off_bytes and
             _ws_plan_off_bytes + _ws_scan_need_bytes <= self.dispatch_warps * self.pull_stages * self.pull_bytes)
@@ -821,7 +824,7 @@ class GCMoERoleKernel:
                 # barrier), so the row read is local and contiguous.
                 sf_ptr = signals.iterator + Uint32(self.pull_meta_sf_words) + \
                     pend_src_rank * Uint32(self.meta_sf_rank_words) + \
-                    pend_src_token * Uint32(self.hidden // 32)
+                    pend_src_token * Uint32(self.hidden // 128)
             else:
                 sf_ptr = cute.make_ptr(
                     Uint32, pend_src_base + Uint64(self.input_sf_words * 4) +
@@ -1842,10 +1845,9 @@ class GCMoERoleKernel:
                                        if self.eco_fast_scan else self.route_experts)
                     scan_lcnt = cute.recast_ptr(
                         dispatch_smem.allocate(scan_lcnt_words * 4, 16), dtype=Uint32)
-                # Only the first num_tokens * topk entries of a peer's table are
-                # live this call; the rest of the capacity-sized region is stale.
+                # Stage up to the common bound. Limit each source's scan to its
+                # live routes because the rest of its table may contain old data.
                 scan_buf_words = Uint32(self.scan_buffer_words)
-                scan_valid = num_tokens * Uint32(self.topk)
                 scan_cnt = expert_token_count
                 for scan_zc in cutlass.range(
                         Uint32(tid), Uint32(self.num_ranks * self.local_experts),
@@ -1962,6 +1964,11 @@ class GCMoERoleKernel:
                 fr_pk01 = Uint32(0)
                 for scan_k in cutlass.range_constexpr(self.self_route_waves):
                     scan_src = scan_block + Uint32(scan_k * self.scan_sms)
+                    scan_valid = num_tokens * Uint32(self.topk)
+                    if cutlass.const_expr(self.has_rank_tokens):
+                        scan_valid = Uint32(0)
+                        if scan_src < Uint32(self.num_ranks):
+                            scan_valid = peer_token_count(peer_ptrs, scan_src) * Uint32(self.topk)
                     if cutlass.const_expr(self.eco and self.eco_fast_scan):
                         if not ws_plan_thread and scan_src < Uint32(self.num_ranks):
                             scan_chunk32 = Uint32(max(self.scan_chunk_warps, 1))
@@ -2133,8 +2140,7 @@ class GCMoERoleKernel:
                                 cute.arch.mbarrier_wait(
                                     scan_bar + Uint32(scan_k * self.scan_split + scan_h),
                                     Uint32(0))
-                                scan_chunk = Uint32(self.num_tokens * self.topk //
-                                                    self.scan_split)
+                                scan_chunk = Uint32(self.scan_chunk_routes)
                                 scan_base = Uint32(scan_h) * scan_chunk
                                 scan_stop = scan_chunk
                                 if scan_valid < scan_base + scan_chunk:
@@ -2210,7 +2216,7 @@ class GCMoERoleKernel:
                                         rep_cnt = scan_lcnt_k[rep_e]
                                         if rep_cnt > Uint32(0):
                                             rep_cursor = Uint32(0)
-                                            rep_chunk = Uint32(self.num_tokens * self.topk // self.scan_split)
+                                            rep_chunk = Uint32(self.scan_chunk_routes)
                                             for scan_h2 in cutlass.range_constexpr(self.scan_split):
                                                 if rep_cursor < rep_cnt:
                                                     rep_tab = cute.recast_ptr(

@@ -266,8 +266,12 @@ Use `eco_rebalance_place` from `gc_moe.eco` to place single-copy slots before
 replicas on each rank. Build metadata with
 `build_eco_meta(phy2log, num_ranks, num_logical, device)` and pass it as
 `eco_meta` when launching the operator. Stage logical expert IDs in
-`topk_idx`. Use distinct IDs per token and the same live token count on
-every rank. Warm up before CUDA Graph capture. When the placement changes,
+`topk_idx`. Use distinct IDs per token. By default every rank uses the same
+live token count. For unequal counts, pass the same `num_tokens_per_rank`
+tuple in process-group rank order and size `y` to the local count. The caller
+can use counts from the batch scheduler or gather the local counts before
+capture. Query routed Block M using the largest count. Warm up before CUDA
+Graph capture and recapture when the count tuple changes. When the placement changes,
 retire graphs captured with the old placement and call
 `sym_buffer.release_cached_launches()` on each workspace wrapper that used it.
 This waits for in-flight work and releases the wrapper's prepared weights,
@@ -278,7 +282,8 @@ cached launches after its graphs have been retired.
 For fused shared experts, allocate with `num_shared_experts` and pass the
 separately packed `shared_l1_weights` and `shared_l2_weights`. Stage
 `shared_l1_acts_sf` using the block size returned by
-`get_block_m_for_gc_moe_eco(..., shared=True)` for the current token count.
+`get_block_m_for_gc_moe_eco(..., shared=True)` for the local token count and pass
+the selected routed tile as `block_m` when counts differ.
 For single-wave selection, also pass `hidden`, `intermediate`, and
 `num_shared_experts`. Use the same explicit overrides as in the launch.
 Routed selection uses `block_m`, then `GC_MOE_BLOCK_M`, then
@@ -286,15 +291,16 @@ Routed selection uses `block_m`, then `GC_MOE_BLOCK_M`, then
 takes precedence over `GC_MOE_SHARED_BLOCK_M` and automatic selection.
 
 ```bash
-# Non-SE, followed by fused SE: accuracy and performance on four GPUs.
-bash scripts/run_eco.sh 4 both
-bash scripts/run_eco_se.sh 4 both
+bash scripts/run_eco.sh 8 both
+bash scripts/run_eco_se.sh 8 both
 ```
 
-The four-rank accuracy suites cover metadata, small token counts, hot
-routing and fused output. See the [routed-expert test](../tests/sm100/test_gc_moe_eco.py)
-and [shared-expert test](../tests/sm100/test_gc_moe_eco_se.py).
-Run `python tests/sm100/test_gc_moe_eco.py` for the CPU placement and metadata checks.
+Both launchers default to eight GPUs. Run `python tests/sm100/test_gc_moe_eco.py` for CPU placement and metadata checks. The standalone readiness tests check input and hotspot changes across graph replays.
+
+```bash
+torchrun --standalone --nproc-per-node=8 tests/sm100/test_gc_moe_eco_readiness.py
+torchrun --standalone --nproc-per-node=8 tests/sm100/test_gc_moe_eco_se_readiness.py
+```
 
 Both launchers accept `test`, `bench` and `both`. The benchmarks use the
 `glm5.2` and `dsv4.1-flash` presets above and compare plain GC with online

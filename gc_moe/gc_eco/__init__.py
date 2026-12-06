@@ -267,12 +267,18 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
                        eplb_logical_experts: int = 0,
                        block_m: int = 0,
                        shared_block_m: int = 0,
-                       shared_single_wave: Optional[bool] = None) -> None:
+                       shared_single_wave: Optional[bool] = None,
+                       num_tokens_per_rank: Optional[Tuple[int, ...]] = None) -> None:
     """Run plain, fused EPLB, or online ECO with this operator's workspace.
 
     For online ECO, create `eco_meta` with `build_eco_meta` and warm up outside
     CUDA Graph capture. Keep metadata immutable for the lifetime of captured
     graphs. For a new placement, build a new table and recapture.
+
+    For unequal local token counts, pass the same ``num_tokens_per_rank``
+    tuple in group rank order on all ranks. Each rank supplies its own number
+    of output rows. CUDA Graphs capture the counts by value, so capture a new
+    graph for a different tuple.
     """
     if not isinstance(sym_buffer, GCECOSymmBuffer):
         raise TypeError('ECO GC MoE requires a GCECOSymmBuffer')
@@ -285,4 +291,4 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
            eco_meta=eco_meta, eco_logical_experts=eco_logical_experts,
            eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts,
            block_m=block_m, shared_block_m=shared_block_m,
-           shared_single_wave=shared_single_wave)
+           shared_single_wave=shared_single_wave, num_tokens_per_rank=num_tokens_per_rank)

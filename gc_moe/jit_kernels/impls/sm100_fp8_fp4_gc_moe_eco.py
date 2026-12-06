@@ -28,6 +28,7 @@ from ...eco.meta import (
     validate_eco_meta,
 )
 from ...impls.sm100_fp8_fp4_gc_moe_eco import GCMoERoleKernel
+from ...layout.sym_buffer import SYM_BUFFER_VALUE_WORDS
 from ...layout.gc_moe_eco import (
     ECO_COUNT_MASK,
     ECO_SIGNAL_OFFSETS,
@@ -318,6 +319,14 @@ class _SymBufferValue(ctypes.Structure):
                 ('rank_idx', ctypes.c_uint32))
 
 
+_RankTokens = ctypes.c_uint64 * MAX_RANKS
+
+
+class _DispatchPeerValue(ctypes.Structure):
+    """Peer addresses followed by the source-rank token counts by value."""
+    _fields_ = (('peers', _SymBufferValue), ('tokens', _RankTokens))
+
+
 def _sym_buffer_value(sym_buffer) -> _SymBufferValue:
     addresses = tuple(int(ptr) for ptr in sym_buffer.peer_addresses)
     rank = int(sym_buffer.rank_idx)
@@ -335,7 +344,7 @@ def _sym_buffer_value(sym_buffer) -> _SymBufferValue:
             raise ValueError('symmetric peer offset exceeds signed int64')
         value.offsets[i] = delta
     value.rank_idx = rank
-    if (ctypes.sizeof(value) != 592 or
+    if (ctypes.sizeof(value) != SYM_BUFFER_VALUE_WORDS * 8 or
             (_SymBufferValue.base.offset, _SymBufferValue.offsets.offset,
              _SymBufferValue.rank_idx.offset) != (0, 8, 584)):
         raise AssertionError('SymBuffer by-value ABI changed')
@@ -513,7 +522,8 @@ def _assemble_role_value_params(ptx: str, role: int,
                                 use_small_tile_path: bool,
                                 ptxas_options: tuple[str, ...] = PTXAS_OPTIONS,
                                 eco: bool = False,
-                                xorder: bool = False) -> tuple[str, bytes, str]:
+                                xorder: bool = False,
+                                rank_tokens: bool = False) -> tuple[str, bytes, str]:
     """Build each role with relative peer value, plus role2's value maps.
 
     ECO: role1 has a static metadata pointer; roles 2/3 have a trailing single-copy slot count.
@@ -541,7 +551,8 @@ def _assemble_role_value_params(ptx: str, role: int,
             raise RuntimeError(f"role{role} CuTe formal {index} changed")
     if 'cvta.to.param::entry.u64' not in ptx or 'ld.param.u64' not in ptx:
         raise RuntimeError(f"role{role} peer parameter load path is missing")
-    ptx = _rewrite_value_formal(ptx, 1, 592, 8)
+    peer_size = ctypes.sizeof(_DispatchPeerValue if rank_tokens else _SymBufferValue)
+    ptx = _rewrite_value_formal(ptx, 1, peer_size, 8)
     if role == 2:
         for map_ordinal in (4, *range(7, map_count + 6)):
             ptx = _rewrite_value_formal(
@@ -557,7 +568,8 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
                  nvlink_timeout_secs: int, routed_weight_linger: bool,
                  self_route_on: bool, use_pull_pipeline: bool,
                  role_resources: tuple,
-                 combine_resources: tuple, compiler_identity: CompilerIdentity) -> tuple:
+                 combine_resources: tuple, compiler_identity: CompilerIdentity,
+                 scan_tokens: int | None) -> tuple:
     status, cuda_context = cu.cuCtxGetCurrent()
     if status != cu.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cannot query CUDA context: {status}")
@@ -570,7 +582,7 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
             tuple(sym_buffer.peer_addresses), sym_buffer.rank_idx,
             sym_buffer.group.size(), sym_buffer.num_experts,
             sym_buffer.num_max_tokens_per_rank,
-            config.tokens, config.block_m, config.shared_block_m,
+            config.tokens, scan_tokens, config.block_m, config.shared_block_m,
             config.hidden, config.intermediate,
             config.local_experts, config.shared_experts,
             config.shared_weight_gran_k, config.clamp != inf,
@@ -667,6 +679,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
     if config.shared_experts != sym_buffer.num_shared_experts:
         raise ValueError('configuration and symmetric-buffer shared experts disagree')
     eco = eco_meta is not None
+    rank_tokens = config.num_tokens_per_rank
+    scan_tokens = max(rank_tokens) if rank_tokens else config.tokens
     eco_logical = 0
     lean_placement = False
     if eco:
@@ -676,7 +690,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
             raise ValueError('EcoMeta must be a contiguous int32 vector on the workspace CUDA device')
         if not sym_buffer.layout.eco:
             raise ValueError('online ECO requires a symmetric workspace with the ECO layout')
-        if config.tokens > ECO_COUNT_MASK:
+        if scan_tokens > ECO_COUNT_MASK:
             raise ValueError('ECO token count exceeds the planner count format')
         eco_dispatch_meta, eco_fixed_by_rank, eco_logical, lean_placement = _eco_dispatch_meta(
             cache.dispatch_metas, eco_meta, eco_logical_experts,
@@ -713,10 +727,10 @@ def prepare_role_binaries(config, y: torch.Tensor,
     pull_staging_bytes = dispatch_config.routing_warps * dispatch_config.pull_stages * dispatch_config.pull_bytes
     if eco:
         waves = ceil_div(sym_buffer.group.size(), dispatch_sms)
-        scan_bytes = waves * align(config.tokens * sym_buffer.num_topk * 8, 16)
+        scan_bytes = waves * align(scan_tokens * sym_buffer.num_topk * 8, 16)
         if waves > dispatch_config.routing_warps or scan_bytes > pull_staging_bytes:
             raise ValueError('ECO self-route scan exceeds the dispatch staging capacity')
-    local_rep_candidate = config.tokens * sym_buffer.num_topk <= 128 and config.local_experts <= 12
+    local_rep_candidate = scan_tokens * sym_buffer.num_topk <= 128 and config.local_experts <= 12
     eco_fused_plan = eco and can_fuse_eco_plan(
         sym_buffer.num_experts, sym_buffer.group.size(), eco_logical, dispatch_sms, dispatch_config,
         local_rep=local_rep_candidate, use_pull_pipeline=use_pull_pipeline)
@@ -753,7 +767,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
     eco_plan_grid = (0 if eco_fused_plan else 1) if eco else 0
     eco_plan_cfg = eco_plan_config(
         sym_buffer.num_experts, sym_buffer.group.size(), eco_logical,
-        config.tokens, eco_unit_config(sym_buffer.group.size(), config.block_m),
+        scan_tokens, eco_unit_config(sym_buffer.group.size(), config.block_m),
         dispatch_sms=dispatch_sms,
         off_epoch=SIGNAL_OFFSETS['recv_parity'],
         off_reps_ready=layout.eco_base + ECO_SIGNAL_OFFSETS['eco_reps_ready'],
@@ -771,7 +785,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
                        shared_l1_weights, shared_l2_weights, stats,
                        nvlink_timeout_secs, routed_weight_linger, self_route_on, use_pull_pipeline,
-                       role_resources, combine_resources, compiler_identity) + (
+                       role_resources, combine_resources, compiler_identity,
+                       scan_tokens if rank_tokens is not None else None) + (
                            (eco_logical, eco_combine_exact, eco_fused_plan, eco_plan_grid, eco_plan_key)
                            if eco else ()) + ((eplb_logical,) if eplb else ())
     prepared = cache.prepared.get(key)
@@ -821,6 +836,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         use_pull_pipeline=role == 1 and use_pull_pipeline,
                         self_route=self_route_on,
                         shared_block_m=config.shared_block_m,
+                        scan_tokens=scan_tokens if role == 1 and rank_tokens else None,
                         eco_plan_config=eco_plan_cfg if (role == 1 and eco_fused_plan) else None)
                     role_kernels.append(role_kernel)
                 binary_key = _binary_key(
@@ -831,7 +847,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                     if eco_fused_plan and eco_local_rep != role_kernels[0].eco_local_rep_idx:
                         raise RuntimeError('ECO local_rep flag disagreed between planner config and Role 1 kernel')
                     signal_view = from_dlpack(sym_buffer.buffer.view(torch.int32))
-                    peer_view = from_dlpack(sym_buffer.buffer.view(torch.int64).flatten()[:74])
+                    peer_view = from_dlpack(sym_buffer.buffer.view(torch.int64).flatten()[:SYM_BUFFER_VALUE_WORDS])
                     map_storage = sym_buffer.buffer.view(torch.uint8).flatten()
                     map_views = tuple(from_dlpack(map_storage[i * 128:(i + 1) * 128])
                                       for i in range(map_count))
@@ -871,7 +887,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
                                 ptx, role, dump_dir, target=compiler_target,
                                 use_small_tile_path=small_tile_path,
                                 ptxas_options=_po,
-                                eco=eco, xorder=eplb and role == 1))
+                                eco=eco, xorder=eplb and role == 1,
+                                rank_tokens=bool(rank_tokens) and role == 1))
                         role_config = role_configs[index]
                         compiled_binaries.append(RoleBinary(
                             role, cubin, role_config.dynamic_smem,
@@ -913,7 +930,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
                                sym_buffer.buffer.data_ptr())
     fixed_args = (ctypes.c_uint32(eco_fixed_by_rank[sym_buffer.rank_idx]),) if eco else ()
     if eco:
-        role1_args = (signal_arg, peer_arg, rank_arg, token_arg,
+        dispatch_peers = _DispatchPeerValue(peer_arg, _RankTokens(*rank_tokens)) if rank_tokens else peer_arg
+        role1_args = (signal_arg, dispatch_peers, rank_arg, token_arg,
                       ctypes.c_void_p(eco_dispatch_meta.data_ptr()), clamp_arg, alpha_arg)
     elif eplb:
         role1_args = (signal_arg, peer_arg, rank_arg, token_arg,
@@ -1035,4 +1053,5 @@ def launch_gc_moe(config, y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights, stats, context,
         eco_meta=eco_meta, eco_logical_experts=eco_logical_experts,
         eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts)
-    context.launch(binaries, arguments, cache=sym_buffer._launch_cache)
+    context.launch(binaries, arguments, cache=sym_buffer._launch_cache,
+                   rank_tokens_bytes=ctypes.sizeof(_RankTokens) if config.num_tokens_per_rank else 0)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from ctypes import c_float
 from dataclasses import dataclass
 from math import inf
+from operator import index
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -29,6 +30,7 @@ class ValidatedCall:
     clamp: float
     alpha: float
     fast_math: bool
+    num_tokens_per_rank: tuple[int, ...] | None = None
 
 
 def _activation_scalars(activation_clamp: Optional[float],
@@ -79,7 +81,8 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
                   activation_alpha: Optional[float],
                   block_m: int = 0,
                   shared_block_m: int = 0,
-                  shared_single_wave: Optional[bool] = None) -> ValidatedCall:
+                  shared_single_wave: Optional[bool] = None,
+                  num_tokens_per_rank: Optional[tuple[int, ...]] = None) -> ValidatedCall:
     weights = (l1_weights, l2_weights, *(weight for weight in
                (shared_l1_weights, shared_l2_weights) if weight is not None))
     if any(not isinstance(pair, (tuple, list)) or len(pair) != 2 or
@@ -102,6 +105,19 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
             tuple(y.shape) != (tokens, h) or tokens > sym_buffer.num_max_tokens_per_rank):
         raise ValueError('y must be contiguous CUDA BF16 [T,H] within capacity')
     ranks = sym_buffer.group.size()
+    scan_tokens = tokens
+    if num_tokens_per_rank is not None:
+        try:
+            num_tokens_per_rank = tuple(index(count) for count in num_tokens_per_rank)
+        except TypeError:
+            raise ValueError('num_tokens_per_rank must contain one integer token count per rank') from None
+        if (len(num_tokens_per_rank) != ranks or
+                not all(0 <= count <= sym_buffer.num_max_tokens_per_rank for count in num_tokens_per_rank) or
+                num_tokens_per_rank[sym_buffer.rank_idx] != tokens):
+            raise ValueError('num_tokens_per_rank must match the world size, buffer capacity and local output rows')
+        scan_tokens = max(num_tokens_per_rank)
+        if all(count == tokens for count in num_tokens_per_rank):
+            num_tokens_per_rank = None
     if sym_buffer.num_experts % ranks:
         raise ValueError('expert count must divide rank count')
     local_e = sym_buffer.num_experts // ranks
@@ -130,7 +146,8 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
             raise ValueError('stats must be contiguous CUDA int32 [local_experts]')
     block_query = (ranks, sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank,
                    tokens, sym_buffer.num_topk)
-    bm = get_block_m_for_gc_moe_eco(*block_query, block_m=block_m)
+    bm = get_block_m_for_gc_moe_eco(ranks, sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank,
+                                    scan_tokens, sym_buffer.num_topk, block_m=block_m)
     sbm = get_block_m_for_gc_moe_eco(
         *block_query,
         shared=True, hidden=h, intermediate=i, num_shared_experts=shared_experts,
@@ -144,7 +161,7 @@ def validate_call(y: torch.Tensor, l1_weights: tuple[torch.Tensor, torch.Tensor]
     if call_layout.nbytes > sym_buffer.buffer.nbytes:
         raise ValueError("symmetric buffer is too small for call's shared experts")
     return ValidatedCall(tokens, bm, sbm, h, i, local_e, shared_experts,
-                         shared_recipe[2], clamp, alpha, bool(fast_math))
+                         shared_recipe[2], clamp, alpha, bool(fast_math), num_tokens_per_rank)
 
 
 def fp8_fp4_gc_moe_eco(y: torch.Tensor,
@@ -165,16 +182,20 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
                     eplb_logical_experts: int = 0,
                     block_m: int = 0,
                     shared_block_m: int = 0,
-                    shared_single_wave: Optional[bool] = None) -> None:
+                    shared_single_wave: Optional[bool] = None,
+                    num_tokens_per_rank: Optional[tuple[int, ...]] = None) -> None:
     """Launch the standalone ECO GC-MoE (online planner, dispatch, compute, combine) in plain,
     fused-EPLB (`eplb_meta`), or online ECO (`eco_meta`) mode."""
+    if num_tokens_per_rank is not None and eco_meta is None:
+        raise ValueError('num_tokens_per_rank requires online ECO metadata')
     config = validate_call(y, l1_weights, l2_weights, sym_buffer,
                            shared_l1_weights, shared_l2_weights,
                            cumulative_local_expert_recv_stats, recipe, activation,
                            activation_clamp, fast_math, shared_recipe,
                            activation_alpha, block_m=block_m,
                            shared_block_m=shared_block_m,
-                           shared_single_wave=shared_single_wave)
+                           shared_single_wave=shared_single_wave,
+                           num_tokens_per_rank=num_tokens_per_rank)
     call_buffer = sym_buffer._for_call(config.shared_experts)
     from ..jit_kernels.impls.sm100_fp8_fp4_gc_moe_eco import launch_gc_moe
     launch_gc_moe(config, y, l1_weights, l2_weights, call_buffer,
