@@ -3,19 +3,17 @@
 set -euo pipefail
 
 suffix=
-test_args=(--gpu)
 if [[ "${GC_MOE_ECO_SE_MODE:-0}" == "1" ]]; then
     suffix=_se
-    test_args=()
 fi
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "Usage: scripts/run_eco${suffix}.sh [GPUS] [both|test|bench] [--models glm5.2,dsv4.1-flash] [benchmark overrides...]"
-    echo "Defaults to four GPUs. The accuracy suite requires four ranks."
+    echo "Defaults to eight GPUs. The accuracy suite requires four or eight ranks."
     exit 0
 fi
 
-world_size=${GC_MOE_NUM_GPUS:-4}
+world_size=${GC_MOE_NUM_GPUS:-8}
 if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
     world_size=$1
     shift
@@ -30,8 +28,8 @@ if [[ ! "$world_size" =~ ^[1-9][0-9]*$ ]]; then
     echo "GPU count must be a positive integer" >&2
     exit 2
 fi
-if [[ "$stage" != bench ]] && (( world_size != 4 )); then
-    echo "The ECO accuracy suite requires four ranks" >&2
+if [[ "$stage" != bench ]] && (( world_size != 4 && world_size != 8 )); then
+    echo "The ECO accuracy suite requires four or eight ranks" >&2
     exit 2
 fi
 
@@ -129,7 +127,7 @@ launch() {
 }
 
 if [[ "$stage" != bench ]]; then
-    launch "${GC_MOE_TEST_PORT:-${MASTER_PORT:-29501}}" "tests/sm100/test_gc_moe_eco${suffix}.py" "${test_args[@]}"
+    launch "${GC_MOE_TEST_PORT:-${MASTER_PORT:-29501}}" "tests/sm100/test_gc_moe_eco${suffix}.py"
 fi
 if [[ "$stage" != test ]]; then
     for model in "${models[@]}"; do

@@ -1,7 +1,7 @@
-"""ECO placement, metadata and four-rank routed-only CUDA regressions.
+"""ECO placement, metadata and routed-only CUDA regressions on four or eight ranks.
 
-Run CPU checks with `python tests/sm100/test_gc_moe_eco.py` or add the CUDA
-checks with `torchrun --standalone --nproc-per-node=4 tests/sm100/test_gc_moe_eco.py --gpu`.
+Run the CPU checks with `python tests/sm100/test_gc_moe_eco.py` or run the
+full suite with `torchrun --standalone --nproc-per-node=8 tests/sm100/test_gc_moe_eco.py`.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import argparse
 import os
 import sys
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -286,7 +287,7 @@ def _check_cpu() -> None:
 
 @dataclass(frozen=True)
 class _Case:
-    tokens: int
+    tokens: int | tuple[int, ...]
     topk: int = 4
     hidden: int = 2048
     intermediate: int = 1024
@@ -299,6 +300,9 @@ class _Case:
     expect_lean: bool | None = None
     eplb: bool = False
     placements: int = 1
+    check_balance: bool = False
+    shared_weight_gran_k: int = 128
+    all_routes_invalid: bool = False
 
 
 def _routed_weights(ids: np.ndarray, case: _Case, device: torch.device):
@@ -317,19 +321,39 @@ def _routed_weights(ids: np.ndarray, case: _Case, device: torch.device):
 
 
 def _shared_weights(case: _Case, device: torch.device):
+    from tests.sm100.test_gc_moe_se import cast_shared_weight_to_fp8
+
     weights = []
     gen = torch.Generator(device=device).manual_seed(71)
     shared_i = case.shared * case.intermediate
+    recipe = (1, 1, 32) if case.shared_weight_gran_k == 32 else (1, 128, 128)
     for n, k in ((2 * shared_i, case.hidden), (case.hidden, shared_i)):
-        payload = (torch.randn((n, k), device=device, generator=gen) * 0.125).to(torch.float8_e4m3fn)
-        scales = torch.full(((k + 511) // 512, n), 0x7F7F7F7F,
-                            device=device, dtype=torch.int32).transpose(-2, -1)
-        weights.append((payload, scales))
+        weight = torch.randn((n, k), device=device, dtype=torch.bfloat16, generator=gen) * 0.05
+        weights.append(cast_shared_weight_to_fp8(weight, recipe))
     return weights
 
 
+def _plan_quota_views(buffer) -> tuple[torch.Tensor, torch.Tensor]:
+    signals = buffer.buffer.view(torch.int32)
+    base = buffer.layout.eco_base
+    ready = (base + ECO_SIGNAL_OFFSETS['eco_plan_ready']) // 4
+    physical = buffer.num_experts
+    quota = (base + ECO_SIGNAL_OFFSETS['eco_quota']) // 4
+    return signals[ready], signals[quota:quota + 2 * physical].view(2, physical)
+
+
+def _read_plan_quotas(buffer) -> np.ndarray:
+    ready, banks = _plan_quota_views(buffer)
+    epoch = int(ready.item()) - 1
+    assert epoch >= 0, 'online planner did not publish a quota table'
+    return banks[epoch & 1].cpu().numpy()
+
+
 def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) -> None:
-    t, topk, e, p = case.tokens, case.topk, case.logical, case.physical
+    tokens = case.tokens if isinstance(case.tokens, tuple) else (case.tokens,) * ranks
+    assert len(tokens) == ranks and min(tokens) >= 0, (case, ranks)
+    t, capacity = tokens[rank], max(1, max(tokens))
+    topk, e, p = case.topk, case.logical, case.physical
     loads = np.ones(e)
     if not case.uniform_placement:
         loads = 1.0 / (np.arange(e) + 1) ** 0.8
@@ -346,23 +370,29 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
     ids = np.argsort(-route_scores, axis=-1)[:, :topk].copy()
     if case.expect_lean is not None:
         assert np.count_nonzero(ids == 0) == case.hot
+    if case.all_routes_invalid:
+        ids.fill(-1)
     routes = torch.from_numpy(ids).to(device)
     route_weights = torch.full((t, topk), 1.0 / topk, device=device)
     gen = torch.Generator(device=device).manual_seed(31 + rank)
     x = (torch.randn((t, case.hidden), device=device, generator=gen) * 0.125).to(torch.float8_e4m3fn)
 
     group = dist.group.WORLD
-    plain = gc_moe.get_symm_buffer_for_gc_moe(group, e, t, topk, case.hidden,
+    plain = gc_moe.get_symm_buffer_for_gc_moe(group, e, capacity, topk, case.hidden,
                                              case.intermediate, num_shared_experts=case.shared)
-    eco = gc_moe.get_symm_buffer_for_gc_moe_eco(group, p, t, topk, case.hidden,
+    eco = gc_moe.get_symm_buffer_for_gc_moe_eco(group, p, capacity, topk, case.hidden,
                                                case.intermediate, num_shared_experts=case.shared)
     for buf in (plain, eco):
         buf.x[:t].copy_(x)
         buf.x_sf[:t].fill_(0x7F7F7F7F)
+        buf.topk_idx.fill_(-1)
         buf.topk_idx[:t].copy_(routes)
         buf.topk_weights[:t].copy_(route_weights)
         if case.shared:
             buf.shared_l1_acts_sf.fill_(0x7F7F7F7F)
+    if isinstance(case.tokens, tuple) and t < capacity:
+        # Simulate live route IDs left in this workspace by a longer batch.
+        eco.topk_idx[t:capacity] = torch.arange(topk, device=device)
 
     plain_ids = np.arange(rank * (e // ranks), (rank + 1) * (e // ranks))
     plain_weights = gc_moe.transform_weights_for_gc_moe(*_routed_weights(plain_ids, case, device))
@@ -371,8 +401,11 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
         shared = _shared_weights(case, device)
         p1, p2 = gc_moe.transform_weights_for_gc_moe(*shared)
         e1, e2 = gc_moe.transform_weights_for_gc_moe_eco(*shared)
-        plain_kwargs = dict(shared_l1_weights=p1, shared_l2_weights=p2, shared_recipe=(1, 128, 128))
-        eco_shared = dict(shared_l1_weights=e1, shared_l2_weights=e2, shared_recipe=(1, 128, 128))
+        recipe = (1, 1, 32) if case.shared_weight_gran_k == 32 else (1, 128, 128)
+        plain_kwargs = dict(shared_l1_weights=p1, shared_l2_weights=p2, shared_recipe=recipe)
+        eco_shared = dict(shared_l1_weights=e1, shared_l2_weights=e2)
+        if case.shared_weight_gran_k != 32:
+            eco_shared['shared_recipe'] = recipe
 
     ref = torch.empty((t, case.hidden), device=device, dtype=torch.bfloat16)
     out = torch.empty_like(ref)
@@ -380,18 +413,41 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
     torch.cuda.synchronize()
     dist.barrier()
 
+    if case.all_routes_invalid and case.shared:
+        from tests.sm100.test_gc_moe_se import cosine, dequantize_reference, reference_linear_pair
+
+        shared_l1, shared_l2 = [dequantize_reference(pair, case.shared_weight_gran_k) for pair in shared]
+        expected_shared = reference_linear_pair(x.float(), shared_l1, shared_l2, float('inf'))
+        agreement = torch.tensor(cosine(ref, expected_shared), device=device)
+        dist.all_reduce(agreement, op=dist.ReduceOp.MIN)
+        assert agreement.item() >= 0.99, (case, agreement.item())
+
+    general_plan = eco_section(phy, ranks, e)[3] == 0
+    check_counts = case.check_balance or (isinstance(case.tokens, tuple) and general_plan)
+    if case.check_balance:
+        assert case.hot > 0 and general_plan, 'requires the general planner'
+    if check_counts:
+        counts = torch.from_numpy(np.bincount(ids[ids >= 0], minlength=e)).to(device)
+        dist.all_reduce(counts)
+        expected_counts = counts.cpu().numpy()
+
     def check(placement: np.ndarray) -> None:
-        max_diff = (out.float() - ref.float()).abs().max()
+        max_diff = (out.float() - ref.float()).abs().max() if t else out.new_zeros((), dtype=torch.float32)
         max_diff = torch.nan_to_num(max_diff, nan=float('inf'))
         dist.all_reduce(max_diff, op=dist.ReduceOp.MAX)
         assert max_diff.item() == 0, (case, max_diff.item())
+        if check_counts:
+            quotas = _read_plan_quotas(eco)
+            totals = np.zeros(e, dtype=np.int64)
+            np.add.at(totals, placement, quotas)
+            assert np.all(quotas >= 0) and np.array_equal(totals, expected_counts), (case, totals, expected_counts)
+            if case.check_balance:
+                copies = quotas[placement == 0]
+                assert copies.size > 1 and copies.min() > 0, (case, copies)
+                blocks = (copies + case.block_m - 1) // case.block_m
+                assert blocks.max() - blocks.min() <= 1, (case, copies, blocks)
         if case.expect_lean is not None:
-            signals = eco.buffer.view(torch.int32)
-            plan_ready = (eco.layout.eco_base + ECO_SIGNAL_OFFSETS['eco_plan_ready']) // 4
-            epoch = int(signals[plan_ready].item()) - 1
-            assert epoch >= 0
-            quota = (eco.layout.eco_base + ECO_SIGNAL_OFFSETS['eco_quota']) // 4 + (epoch & 1) * p
-            copies = signals[quota:quota + p].cpu().numpy()[placement == 0]
+            copies = _read_plan_quotas(eco)[placement == 0]
             assert copies.size == 2 and copies.sum() == case.hot * ranks, (case, copies)
             # LEAN assigns whole blocks for 4080 tokens. The even fallback
             # splits this count as 2040/2040, which is not block-aligned.
@@ -412,6 +468,8 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
             eco_kwargs.update(eplb_meta=metas[0], eplb_logical_experts=e)
         else:
             eco_kwargs['eco_meta'] = gc_moe.build_eco_meta(placement, ranks, e, device)
+            if isinstance(case.tokens, tuple):
+                eco_kwargs['num_tokens_per_rank'] = tokens
 
         def launch():
             gc_moe.fp8_fp4_gc_moe_eco(out, *eco_weights, eco, block_m=case.block_m, **eco_kwargs)
@@ -450,7 +508,116 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
         print(f'ok CUDA {case}', flush=True)
 
 
-def _check_gpu(cases: tuple[_Case, ...]) -> None:
+def _check_rank_token_switch(case: _Case, device: torch.device, rank: int, ranks: int, *, fused: bool) -> None:
+    vectors = ((case.tokens, 32, 0, 64) + (16,) * (ranks - 4),
+               (case.tokens, 32, 64, 0) + (16,) * (ranks - 4))
+    counts = tuple(vector[rank] for vector in vectors)
+    rows = np.arange(case.tokens * case.topk).reshape(case.tokens, case.topk)
+    half = case.logical // 2
+    routes = [(rows + 7 * source) % half + (source % 2) * half for source in range(ranks)]
+    expected_counts = [np.bincount(np.concatenate([ids[:t].ravel() for ids, t in zip(routes, vector)]),
+                                   minlength=case.logical) for vector in vectors]
+    assert not np.array_equal(*expected_counts)
+    placement = eco_rebalance_place(np.arange(1, case.logical + 1) ** -0.8, ranks, case.physical)
+    assert eco_section(placement, ranks, case.logical)[3] == 0, 'requires the general planner'
+    meta = gc_moe.build_eco_meta(placement, ranks, case.logical, device)
+    group = dist.group.WORLD
+    geometry = (case.tokens, case.topk, case.hidden, case.intermediate)
+    plain = gc_moe.get_symm_buffer_for_gc_moe(group, case.logical, *geometry)
+    eco = gc_moe.get_symm_buffer_for_gc_moe_eco(group, case.physical, *geometry)
+    graphs = []
+    try:
+        gen = torch.Generator(device=device).manual_seed(77 + rank)
+        x = (torch.randn((case.tokens, case.hidden), device=device, generator=gen) * 0.125).to(torch.float8_e4m3fn)
+        ids = torch.from_numpy(routes[rank]).to(device)
+        sf_rows = torch.arange(case.tokens, device=device, dtype=torch.int32)[:, None]
+        sf_cols = torch.arange(case.hidden // 128, device=device, dtype=torch.int32)[None, :]
+        exponents = 121 + (sf_rows + 3 * sf_cols + rank) % ranks
+        scales = exponents * 0x01010101
+        for buf in (plain, eco):
+            buf.x[:case.tokens].copy_(x)
+            buf.x_sf[:case.tokens].copy_(scales)
+            buf.topk_idx[:case.tokens].copy_(ids)
+            buf.topk_weights[:case.tokens].fill_(1.0 / case.topk)
+
+        plain_ids = np.array_split(np.arange(case.logical), ranks)[rank]
+        eco_ids = np.array_split(placement, ranks)[rank]
+        plain_weights = gc_moe.transform_weights_for_gc_moe(*_routed_weights(plain_ids, case, device))
+        eco_weights = gc_moe.transform_weights_for_gc_moe_eco(*(
+            (payload, scales.contiguous()) for payload, scales in _routed_weights(eco_ids, case, device)))
+        storage = torch.empty((case.tokens, case.hidden), device=device, dtype=torch.bfloat16)
+        refs = [torch.empty_like(storage[:count]) for count in counts]
+        torch.cuda.synchronize()
+        dist.barrier()
+        for ref in refs:
+            gc_moe.fp8_fp4_gc_moe(ref, *plain_weights, plain)
+            torch.cuda.synchronize()
+            dist.barrier()
+
+        def launch(index):
+            gc_moe.fp8_fp4_gc_moe_eco(storage[:counts[index]], *eco_weights, eco, eco_meta=meta,
+                                     block_m=case.block_m, num_tokens_per_rank=vectors[index])
+
+        plan_ready, quota_banks = _plan_quota_views(eco)
+
+        def check(index, output, ready, banks):
+            epoch = int(ready.item()) - 1
+            matches = torch.equal(output, refs[index])
+            totals = np.zeros(case.logical, dtype=np.int64)
+            np.add.at(totals, placement, banks[epoch & 1].cpu().numpy())
+            correct = epoch >= 0 and matches and np.array_equal(totals, expected_counts[index])
+            failed = torch.tensor(int(not correct), device=device)
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            assert failed.item() == 0, (vectors[index], rank, epoch, matches, totals, expected_counts[index])
+
+        # Snapshot each result on the launch stream. Both quota banks are kept
+        # so selecting the published epoch does not synchronize between launches.
+        queued = []
+        for index in (0, 1, 0):
+            output = storage[:counts[index]]
+            output.fill_(float('nan'))
+            launch(index)
+            queued.append((index, output.clone(), plan_ready.clone(), quota_banks.clone()))
+        for snapshot in queued:
+            check(*snapshot)
+
+        cache = eco._launch_cache
+        prepared_count = len(set(counts))
+        assert len(cache.dispatch_metas) == 1 and len(cache.prepared) == prepared_count
+        assert sum(len(ctx.graphs[cache]) for ctx in cache.contexts) == prepared_count
+        expected_roles = (1, 2, 3) if fused else (1, 2, 3, 4)
+        actual_roles = {tuple(binary.role for binary in prepared.binaries) for prepared in cache.prepared.values()}
+        assert actual_roles == {expected_roles}, (case, actual_roles, expected_roles)
+        for index in (0, 1):
+            graph = torch.cuda.CUDAGraph()
+            dist.barrier()
+            with torch.cuda.graph(graph):
+                launch(index)
+            graphs.append(graph)
+        del graph
+
+        launch(1)
+        check(1, storage[:counts[1]], plan_ready, quota_banks)
+        for index in (0, 1, 0):
+            graphs[index].replay()
+            check(index, storage[:counts[index]], plan_ready, quota_banks)
+        assert len(cache.dispatch_metas) == 1 and len(cache.prepared) == prepared_count
+        assert sum(len(ctx.graphs[cache]) for ctx in cache.contexts) == prepared_count
+        contexts = tuple(cache.contexts)
+        graphs.clear()
+        eco.release_cached_launches()
+        assert not (cache.prepared or cache.dispatch_metas or cache.contexts)
+        assert all(cache not in ctx.graphs for ctx in contexts)
+    finally:
+        graphs.clear()
+        eco.destroy()
+        plain.destroy()
+    if rank == 0:
+        planner = 'fused' if fused else 'standalone'
+        print(f'ok ECO rank token switch with {planner} planner, SF staging and independent CUDA graphs', flush=True)
+
+
+def _check_gpu(make_cases: Callable[[int], tuple[_Case, ...]], *, check_rank_token_switch: bool = False) -> None:
     local_rank = int(os.environ['LOCAL_RANK'])
     torch.cuda.set_device(local_rank)
     device = torch.device('cuda', local_rank)
@@ -459,39 +626,60 @@ def _check_gpu(cases: tuple[_Case, ...]) -> None:
     dist.init_process_group('nccl', device_id=device)
     rank, ranks = dist.get_rank(), dist.get_world_size()
     try:
-        if ranks != 4:
-            raise ValueError('ECO CUDA regression uses four ranks')
-        for case in cases:
+        if ranks not in (4, 8):
+            raise ValueError(f'ECO CUDA regression requires 4 or 8 ranks, got {ranks}')
+        for case in make_cases(ranks):
+            if case.logical % ranks or case.physical % ranks:
+                raise ValueError(f'ECO fixture E={case.logical}, P={case.physical} must shard evenly across {ranks} ranks')
             _check_gpu_case(case, device, rank, ranks)
+        if check_rank_token_switch:
+            with patch.dict(os.environ, {'GC_MOE_PULL_META': '2', 'GC_MOE_PULL_PIPE': '1'}):
+                _check_rank_token_switch(_Case(128, logical=64, physical=96), device, rank, ranks, fused=True)
+                _check_rank_token_switch(_Case(128, hidden=1024, intermediate=512, logical=256, physical=1016),
+                                         device, rank, ranks, fused=False)
     finally:
         dist.destroy_process_group()
 
 
+def _routed_cases(ranks: int) -> tuple[_Case, ...]:
+    # Both rank counts divide the global LEAN limit of 255 BM16 blocks.
+    lean_tokens = 255 * 16 // ranks
+    return (
+        _Case(1, topk=3),
+        _Case(4, placements=5),
+        _Case(8, eplb=True),
+        _Case(9),
+        _Case(64, logical=64, physical=96),
+        _Case(2048, logical=64, physical=72, hot=1203),
+        _Case(2048, logical=64, physical=96, hot=1203),
+        # Exercise the compile-time LEAN selection and both runtime outcomes.
+        _Case(lean_tokens, topk=1, hidden=4096, hot=lean_tokens, block_m=16,
+              uniform_placement=True, expect_lean=True),
+        _Case(lean_tokens + 1, topk=1, hidden=4096, hot=lean_tokens, block_m=16,
+              uniform_placement=True, expect_lean=True),
+        _Case(lean_tokens + 1, topk=1, hidden=4096, hot=lean_tokens + 1, block_m=16,
+              uniform_placement=True, expect_lean=False),
+        _Case(2048, topk=1, hidden=4096, hot=2048, block_m=16, uniform_placement=True),
+        _Case(4, hidden=1024, intermediate=512, logical=256, physical=1016),
+        _Case((0,) * ranks),
+        _Case((0, 7, 1, 4) * (ranks // 4)),
+        _Case((0, 33) * (ranks // 2), logical=64, physical=96, block_m=0),
+        _Case((0,) * (ranks - 1) + (65,)),
+        _Case(129, topk=1, logical=64, physical=96, hot=129, check_balance=True),
+        _Case(33, topk=8, hidden=6144, intermediate=2048, logical=256, physical=288, block_m=0),
+        _Case(33, topk=6, hidden=5120, intermediate=2304, logical=384, physical=416, block_m=0),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--gpu', action='store_true', help='run the four-rank CUDA regression')
+    parser.add_argument('--gpu', action='store_true', help='run the four- or eight-rank CUDA regression')
     args = parser.parse_args()
-    if not args.gpu or int(os.environ.get('RANK', '0')) == 0:
+    run_gpu = args.gpu or 'LOCAL_RANK' in os.environ
+    if not run_gpu or int(os.environ.get('RANK', '0')) == 0:
         _check_cpu()
-    if args.gpu:
-        _check_gpu((
-            _Case(1, topk=3),
-            _Case(4, placements=5),
-            _Case(8, eplb=True),
-            _Case(9),
-            _Case(64, logical=64, physical=96),
-            _Case(2048, logical=64, physical=72, hot=1203),
-            _Case(2048, logical=64, physical=96, hot=1203),
-            # At 255 BM16 blocks, exercise both compile-time and runtime LEAN selection.
-            _Case(1020, topk=1, hidden=4096, hot=1020, block_m=16, uniform_placement=True,
-                  expect_lean=True),
-            _Case(1021, topk=1, hidden=4096, hot=1020, block_m=16, uniform_placement=True,
-                  expect_lean=True),
-            _Case(1021, topk=1, hidden=4096, hot=1021, block_m=16, uniform_placement=True,
-                  expect_lean=False),
-            _Case(2048, topk=1, hidden=4096, hot=2048, block_m=16, uniform_placement=True),
-            _Case(4, hidden=1024, intermediate=512, logical=256, physical=1016),
-        ))
+    if run_gpu:
+        _check_gpu(_routed_cases, check_rank_token_switch=True)
 
 
 if __name__ == '__main__':
